@@ -10,6 +10,8 @@ from typing import Any, Iterable
 
 import streamlit as st
 
+from utils.ai_text_sanitizer import sanitize_ai_text
+
 try:
     from openai import OpenAI
 except ImportError:  # openai 패키지가 없을 때도 일반 페이지는 열리도록 한다.
@@ -263,6 +265,8 @@ PM_TOPIC_KEYWORDS = (
     "설정을 바꾼 뒤", "설정 변경", "변경 후", "결과를 확인", "결과 확인",
     "다시 계산", "재계산", "재배치 설정", "운영 정책 설정",
     "시스템 설정", "설정 화면", "설정값", "설정 값",
+    "미충족 대여수요", "예상 미충족 대여수요", "미충족 대여 수요는",
+    "대여수요", "대여 수요", "충분해", "충분한가", "충분한지",
 )
 
 FOLLOW_UP_REFERENCES = (
@@ -281,13 +285,17 @@ OUT_OF_SCOPE_MESSAGE = (
 
 
 def _contains_pm_topic(text: str) -> bool:
-    """질문 또는 대화 내용에 프로젝트 관련 주제가 명시되어 있는지 확인한다."""
-    normalized = re.sub(r"\s+", " ", str(text)).strip().lower()
-    return any(keyword in normalized for keyword in PM_TOPIC_KEYWORDS)
+    """띄어쓰기 차이에 영향을 받지 않고 프로젝트 관련 주제를 확인한다."""
+    normalized = re.sub(r"\s+", "", str(text)).casefold()
+    return any(re.sub(r"\s+", "", keyword).casefold() in normalized for keyword in PM_TOPIC_KEYWORDS)
 
 
-def _is_pm_related(question: str, history: list[dict[str, Any]] | None = None) -> bool:
-    """PM 운영·현재 프로젝트 질문만 허용하고, 문맥형 후속 질문은 예외로 허용한다."""
+def _is_pm_related(
+    question: str,
+    history: list[dict[str, Any]] | None = None,
+    page_key: str | None = None,
+) -> bool:
+    """앱 내 유효한 화면에서 나온 질문은 모델에 전달하고, 모델 지침으로 범위를 판단한다."""
     normalized = re.sub(r"\s+", " ", question).strip().lower()
     if not normalized:
         return False
@@ -312,12 +320,17 @@ def _is_pm_related(question: str, history: list[dict[str, Any]] | None = None) -
         if len(normalized) <= 15 and normalized.startswith(follow_up_starters):
             return True
 
+    # 도우미는 GoruFleet 화면 안에서만 노출되므로, 화면 문맥이 있는 질문은
+    # 키워드 누락으로 차단하지 않고 모델의 지원 범위 지침에 따라 응답 여부를 결정한다.
+    if page_key in PAGE_GUIDE:
+        return True
+
     return False
 
 
 def _normalize_answer_markdown(answer: str) -> str:
     """따옴표 전체를 감싼 불필요한 굵게 표시와 잘못된 줄바꿈을 정리한다."""
-    normalized = str(answer or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    normalized = sanitize_ai_text(str(answer or "").replace("\r\n", "\n").replace("\r", "\n")).strip()
 
     # 모델이 내부 안내용 레이블을 답변에 노출한 경우 제거한다.
     normalized = re.sub(r"\[인용문 출처\]\s*:?\s*", "", normalized, flags=re.IGNORECASE)
@@ -450,6 +463,15 @@ def _build_messages(page_key: str, page_context: str) -> list[dict[str, str]]:
 {page_context}
 
 {page_specific_rules}
+[지원 범위 및 용어 규칙]
+- 지원 범위는 GoruFleet의 공유 PM 운영, 대여소 재고, 수요 예측, 프로모션, 직접 재배치, 운영 정책 및 보고서다.
+- 화면의 주제와 무관한 질문은 답하지 말고 다음과 같이 안내한다: "${OUT_OF_SCOPE_MESSAGE}"
+- 질문에 프로젝트 키워드가 직접 포함되지 않아도 현재 화면과 대화 맥락상 관련된 질문이면 지원 범위로 처리한다.
+- "미충족 대여수요"와 "예상 미충족 대여 수요"는 같은 지표를 뜻한다.
+- "고장 의심"은 비정상 이용 패턴을 규칙으로 추출한 현장 점검 후보 기록이다. 실제 고장 판정, 고장 상태 확정, 정비 완료를 뜻하지 않는다.
+- 본문 용어는 "대여소"로 통일하고 "정류소" 표현은 사용하지 않는다.
+- 한자, 중국어, 일본어 문자를 출력하지 않는다. 한국어 표현으로 바꾸고, 문자 깨짐이나 대체 문자(�)가 생기면 해당 문장을 다시 작성한다.
+
 [응답 방식]
 - 신입 운영자도 이해할 수 있도록 전문용어는 처음 나올 때 짧게 풀어서 설명한다.
 - 사용자의 질문에 먼저 직접 답한 뒤, 필요할 때 계산 기준이나 다음 행동을 설명한다.
@@ -462,6 +484,7 @@ def _build_messages(page_key: str, page_context: str) -> list[dict[str, str]]:
 - 인용문이나 작은따옴표·큰따옴표로 감싼 문구 전체를 **굵게 표시**로 감싸지 않는다.
 - Markdown의 굵게 표시, 제목, 목록 기호는 반드시 열고 닫는 기호를 완성하고 문장 중간에서 끊지 않는다.
 - 답변에 '[대화 당시 화면]'이나 '[인용문 출처]' 같은 내부 메타데이터 레이블을 출력하지 않는다.
+- 한자·중국어·일본어 문자와 U+FFFD 대체 문자를 최종 답변에 남기지 않는다.
 - 한국어로 답변한다.
 """.strip()
 
@@ -487,7 +510,7 @@ def _append_history(history: list[dict[str, Any]], item: dict[str, Any]) -> None
 def _ask_question(question: str, page_key: str, page_context: str) -> None:
     """질문을 검증한 뒤 기존 대화 아래에 사용자 질문과 답변을 순서대로 표시한다."""
     history = st.session_state.setdefault(HISTORY_KEY, [])
-    in_scope = _is_pm_related(question, history)
+    in_scope = _is_pm_related(question, history, page_key)
 
     with st.chat_message("user"):
         st.markdown(question)
