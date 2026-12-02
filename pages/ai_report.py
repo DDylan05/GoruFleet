@@ -2325,6 +2325,7 @@ context_text = json.dumps(report_context, ensure_ascii=False, indent=2, default=
 
 # 분석 조건·입력 파일·작성자 요청이 바뀌면 이전 보고서는 현재 조건의 결과가 아니므로 초기화한다.
 report_scope_key = (
+    "standard_7_section_v1",
     selected_date,
     selected_stage,
     int(rolling_reference_hour),
