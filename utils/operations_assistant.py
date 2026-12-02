@@ -257,6 +257,12 @@ PM_TOPIC_KEYWORDS = (
     "배터리", "정비", "수요 예측 모델", "랜덤포레스트",
     "랜덤 포레스트", "회귀분석", "시계열", "mae", "rmse", "r2",
     "데이터 전처리", "모델 성능", "예측 모델", "예측모델",
+    "최대 이동 거리", "최대 이동거리", "최대 직선거리",
+    "최소 이동 수량", "최소이동수량", "최소 이동량",
+    "작업 묶음 수", "기본값", "기본 설정값", "실제 적용값", "적용값",
+    "설정을 바꾼 뒤", "설정 변경", "변경 후", "결과를 확인", "결과 확인",
+    "다시 계산", "재계산", "재배치 설정", "운영 정책 설정",
+    "시스템 설정", "설정 화면", "설정값", "설정 값",
 )
 
 FOLLOW_UP_REFERENCES = (
@@ -312,6 +318,11 @@ def _is_pm_related(question: str, history: list[dict[str, Any]] | None = None) -
 def _normalize_answer_markdown(answer: str) -> str:
     """따옴표 전체를 감싼 불필요한 굵게 표시와 잘못된 줄바꿈을 정리한다."""
     normalized = str(answer or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+
+    # 모델이 내부 안내용 레이블을 답변에 노출한 경우 제거한다.
+    normalized = re.sub(r"\[인용문 출처\]\s*:?\s*", "", normalized, flags=re.IGNORECASE)
+    normalized = re.sub(r"\[대화 당시 화면:[^\]\n]*\]\s*", "", normalized, flags=re.IGNORECASE)
+    normalized = re.sub(r"\n{3,}", "\n\n", normalized).strip()
 
     # 인용문 전체에 적용된 굵게 표시 제거: **'문구'**, **‘문구’**, **"문구"**, **“문구”**
     quoted_patterns = (
@@ -442,7 +453,7 @@ def _build_messages(page_key: str, page_context: str) -> list[dict[str, str]]:
 [응답 방식]
 - 신입 운영자도 이해할 수 있도록 전문용어는 처음 나올 때 짧게 풀어서 설명한다.
 - 사용자의 질문에 먼저 직접 답한 뒤, 필요할 때 계산 기준이나 다음 행동을 설명한다.
-- 현재 화면 컨텍스트와 이전 대화의 페이지 정보를 참고한다.
+- 현재 화면 컨텍스트를 우선하고, 이전 대화 내용은 대화 흐름을 파악하기 위한 참고로 사용한다.
 - 프로모션 지표의 계산 기준은 사용자가 묻거나 해석이 필요한 경우에만 설명하고, 먼저 결론을 답한 뒤 기대값과 단일 모의 결과의 차이를 필요한 만큼만 덧붙인다.
 - 현재 화면 컨텍스트에 없는 수치나 최신 설정을 추정하지 않는다.
 - 프로젝트 지식과 화면 컨텍스트에서 근거를 찾을 수 없는 기능·수치·정책은 만들어내지 말고 확인할 수 없다고 답한다.
@@ -450,6 +461,7 @@ def _build_messages(page_key: str, page_context: str) -> list[dict[str, str]]:
 - 단순 개념 질문에는 불필요하게 긴 보고서를 작성하지 않는다.
 - 인용문이나 작은따옴표·큰따옴표로 감싼 문구 전체를 **굵게 표시**로 감싸지 않는다.
 - Markdown의 굵게 표시, 제목, 목록 기호는 반드시 열고 닫는 기호를 완성하고 문장 중간에서 끊지 않는다.
+- 답변에 '[대화 당시 화면]'이나 '[인용문 출처]' 같은 내부 메타데이터 레이블을 출력하지 않는다.
 - 한국어로 답변한다.
 """.strip()
 
@@ -461,11 +473,7 @@ def _build_messages(page_key: str, page_context: str) -> list[dict[str, str]]:
         content = item.get("content", "")
         if role not in {"user", "assistant"} or not content or item.get("in_scope", True) is False:
             continue
-        origin = PAGE_GUIDE.get(item.get("page_key", ""), {}).get("title", "이전 화면")
-        messages.append({
-            "role": role,
-            "content": f"[대화 당시 화면: {origin}]\n{content}",
-        })
+        messages.append({"role": role, "content": content})
 
     return messages
 
