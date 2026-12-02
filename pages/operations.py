@@ -10,6 +10,7 @@ from html import escape as html_escape
 
 from utils.daily_model_pipeline import DATA_DIR, STATION_PATH
 from utils.page_header import render_page_title
+from utils.operations_assistant import render_operations_assistant
 from utils.operations_simulator import PREDICTION_DIR, build_history_path
 from utils.rolling_operations import run_rolling_operations
 from utils.kakao_station_map import render_kakao_station_map
@@ -929,6 +930,20 @@ suspect_hour_total_label = (
     f"{float(suspect_hour_total):,.0f}건"
     if pd.notna(suspect_hour_total) else "0건"
 )
+
+# 페이지 공통 AI 운영 도우미에 현재 분석 조건과 주요 운영 지표를 전달한다.
+operations_assistant_context = {
+    "행정구": selected_district,
+    "기준 날짜": selected_date.strftime("%Y-%m-%d"),
+    "기준 시간": f"{int(selected_hour):02d}:00",
+    "공급부족 정류소 수": shortage_count,
+    "적정 정류소 수": normal_count,
+    "공급과잉 정류소 수": surplus_count,
+    "예상 미충족 대여 수요": round(float(unmet_demand), 2),
+    "적정 재고 범위 만족률(%)": round(float(satisfaction), 2),
+    "기준 시간 고장 의심 이용 건수": suspect_hour_total_label,
+}
+render_operations_assistant("operations", context=operations_assistant_context)
 
 # 현재 운영 KPI는 전체 운영 추이 탭 상단에서만 출력한다.
 
