@@ -21,6 +21,7 @@ except ImportError:
     DocxDocument = None
 
 from utils.operations_assistant import render_operations_assistant
+from utils.ai_text_sanitizer import sanitize_ai_text
 from utils.page_header import render_page_title
 from utils.relocation_settings import load_relocation_settings
 from utils.relocation_planner import get_promotion_result_signature
@@ -542,7 +543,7 @@ def normalize_korean_honorifics(markdown: str) -> str:
 
 def normalize_report_markdown(answer: str) -> str:
     """AI 보고서 출력을 공통 도우미 모듈에 의존하지 않고 정리한다."""
-    normalized = str(answer or "")
+    normalized = sanitize_ai_text(str(answer or ""))
     # 영문 연결 표현이 문장에 섞여 나오면 자연스러운 한국어로 통일한다.
     english_connectors = (
         (r"immediate\s+targets?(?=\s|[이가은는를과와의에로으로])", "즉시 대응 대상"),
@@ -2291,6 +2292,15 @@ report_instructions = """
 26. 자동 포함된 정류소 수는 점검 방문 지점 수입니다. 고장 자전거 수, 회수 대상 대수 또는 수리 완료 대수로 해석하지 않습니다.
 19. 직접 재배치 결과가 연결되는 경우 기준 시간은 운영 기준 시각과 동일한 조건인지 확인합니다.
 20. 사실·가설·권고를 구분하고 불확실한 원인은 '가능성'으로 표현합니다.
+
+[용어 및 문자 출력 제한]
+- '고장 의심'은 정상 이용 기준에서 벗어난 이용 패턴을 규칙으로 추출한 현장 점검 후보 기록입니다. 실제 기기 고장 확정, 고장 상태 판정, 정비 완료 또는 회수 완료를 뜻하지 않습니다.
+- '고장 의심'을 설명할 때는 '이용 패턴이 비정상적이어서 점검이 필요한 후보 기록'이라는 의미로 표현합니다. 실제 고장 자전거라고 단정하지 않습니다.
+- '대여소' 용어를 사용하고 '정류소'로 바꾸지 않습니다.
+- '미충족 대여수요'는 예상 대여 수요 중 재고 부족으로 충족하지 못할 것으로 계산된 수요이며, 공급부족 대여소 수와 구분합니다.
+- 한국어, 표준 영문 약어, 숫자와 일반 문장부호만 사용합니다. 한자·중국어·일본어 문자를 넣지 않습니다.
+- 문자 깨짐이나 U+FFFD 대체 문자(�)가 포함된 단어가 있으면 해당 단어가 포함된 문장을 한국어로 다시 작성합니다.
+- 최종 답변에서 한자나 대체 문자가 남지 않았는지 확인합니다.
 
 한국어로 작성합니다. 보고서 자체에는 별도의 서론이나 마무리 인사말을 붙이지 않습니다.
 """.strip()
