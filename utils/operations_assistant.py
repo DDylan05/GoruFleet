@@ -321,7 +321,7 @@ def _normalize_answer_markdown(answer: str) -> str:
 
     # 모델이 내부 안내용 레이블을 답변에 노출한 경우 제거한다.
     normalized = re.sub(r"\[인용문 출처\]\s*:?\s*", "", normalized, flags=re.IGNORECASE)
-    normalized = re.sub(r"\[대화 당시 화면:[^\]\n]*\]\s*", "", normalized, flags=re.IGNORECASE)
+    normalized = re.sub(r"\[대화 당시 화면(?::[^\]\n]*)?\]\s*", "", normalized, flags=re.IGNORECASE)
     normalized = re.sub(r"\n{3,}", "\n\n", normalized).strip()
 
     # 인용문 전체에 적용된 굵게 표시 제거: **'문구'**, **‘문구’**, **"문구"**, **“문구”**
@@ -473,7 +473,7 @@ def _build_messages(page_key: str, page_context: str) -> list[dict[str, str]]:
         content = item.get("content", "")
         if role not in {"user", "assistant"} or not content or item.get("in_scope", True) is False:
             continue
-        messages.append({"role": role, "content": content})
+        messages.append({"role": role, "content": _normalize_answer_markdown(content)})
 
     return messages
 
