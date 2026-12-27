@@ -1,9 +1,13 @@
-streamlit
+streamlit>=1.52
 pandas
 numpy
 scikit-learn
 joblib
+psutil
 plotly
 openai
 python-docx
 openpyxl
+psycopg[binary]
+requests
+scipy

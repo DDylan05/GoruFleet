@@ -25,11 +25,13 @@ from utils.daily_model_pipeline import (RENTAL_FEATURES,RETURN_FEATURES,load_lat
 
 BASE_DIR = Path(__file__).resolve().parents[1]
 OUTPUT_DIR = BASE_DIR / "outputs/prediction_results"
+WEATHER_PREDICTION_DIR = OUTPUT_DIR / "weather_candidate"
+PREDICTION_KEYS = ["기준_날짜", "대여소_ID", "기준_시간대"]
 
 
-def load_prediction_models() -> tuple[Pipeline, Pipeline, dict]:
-    """최신 대여·반납 모델과 메타데이터를 불러온다."""
-    return load_latest_models()
+def load_prediction_models(*, model_generation: str = "1.0") -> tuple[Pipeline, Pipeline, dict]:
+    """지정한 세대의 최신 대여·반납 모델과 메타데이터를 불러온다."""
+    return load_latest_models(model_generation=model_generation)
 
 
 def _extract_station_categories(model: Pipeline, station_feature: str) -> set[str]:
@@ -104,7 +106,7 @@ def build_prediction_grid(station_ids: Iterable[str],
     ).to_frame(index=False)
 
     grid["기준_시간대"] = grid["기준_시간대"].astype(int)
-    grid["요일"] = grid["기준_날짜"].dt.dayofweek.astype(int)
+    grid["요일"] = grid["기준_날짜"].dt.day_of_week.astype(int)
 
     return grid
 
@@ -135,7 +137,7 @@ def predict_station_demand(
     if not hours.between(0, 23).all() or not (hours % 1 == 0).all():
         raise ValueError("기준_시간대는 정수 0~23 사이여야 합니다.")
     grid["기준_시간대"] = hours.astype(int)
-    grid["요일"] = grid["기준_날짜"].dt.dayofweek.astype(int)
+    grid["요일"] = grid["기준_날짜"].dt.day_of_week.astype(int)
 
     key_cols = ["기준_날짜", "대여소_ID", "기준_시간대"]
     if grid.duplicated(key_cols).any():
@@ -158,25 +160,34 @@ def predict_station_demand(
     rental_predictions = rental_model.predict(rental_features)
     return_predictions = return_model.predict(return_features)
 
+    return format_demand_predictions(grid, rental_predictions, return_predictions)
+
+
+def format_demand_predictions(grid: pd.DataFrame, rental_predictions, return_predictions) -> pd.DataFrame:
+    """Use the same CSV schema for legacy and weather-enhanced forecasts."""
+    grid = grid[[*PREDICTION_KEYS, "요일"]].copy()
     grid["대여예측건수"] = np.clip(np.asarray(rental_predictions, dtype=float), 0, None)
     grid["반납예측건수"] = np.clip(np.asarray(return_predictions, dtype=float), 0, None)
 
     grid["예상_재고변화"] = grid["반납예측건수"] - grid["대여예측건수"]
     grid["예상_순유출량"] = grid["대여예측건수"] - grid["반납예측건수"]
 
-    return grid.sort_values(key_cols).reset_index(drop=True)
+    return grid.sort_values(PREDICTION_KEYS).reset_index(drop=True)
 
 def run_demand_prediction(
     start_date: str | None = None,
     end_date: str | None = None,
     output_path: str | Path | None = None,
     hours: Iterable[int] = range(24),
+    *,
+    model_generation: str = "1.0",
 ) -> pd.DataFrame:
     """최신 모델로 예측을 수행하고 CSV로 저장한 뒤 결과를 반환한다.
 
     날짜를 생략하면 모델 메타데이터의 model_date를 하루 예측 기준일로 사용한다.
+    model_generation="2.0"은 API 집계로 학습한 모델을 선택한다.
     """
-    rental_model, return_model, metadata = load_prediction_models()
+    rental_model, return_model, metadata = load_prediction_models(model_generation=model_generation)
     station_ids = get_model_station_ids(rental_model, return_model)
 
     model_date = metadata.get("model_date")
@@ -225,12 +236,14 @@ def main() -> None:
     parser.add_argument("--start-date", default=None, help="예측 시작일(YYYYMMDD)")
     parser.add_argument("--end-date", default=None, help="예측 종료일(YYYYMMDD, 포함)")
     parser.add_argument("--output", default=None, help="결과 CSV 저장 경로")
+    parser.add_argument("--model-generation", choices=["1.0", "2.0"], default="1.0")
     args = parser.parse_args()
 
     run_demand_prediction(
         start_date=args.start_date,
         end_date=args.end_date,
         output_path=args.output,
+        model_generation=args.model_generation,
     )
 if __name__ == "__main__":
     main()

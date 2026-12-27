@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import re
+from datetime import datetime
 from io import BytesIO
 from pathlib import Path
 from typing import Any
@@ -21,6 +22,11 @@ except ImportError:
     DocxDocument = None
 
 from utils.operations_assistant import render_operations_assistant
+from utils.live_data_probe import KST
+from utils.live_analysis import load_live_analysis
+from utils.live_refresh import report_publications
+from utils.daily_forecast import baseline_for, eligible_forecasts, recent_pairs
+from utils.live_views import format_time, get_live_store, live_ai_context, live_stage
 from utils.ai_text_sanitizer import sanitize_ai_text
 from utils.page_header import render_page_title
 from utils.relocation_settings import load_relocation_settings
@@ -1717,8 +1723,105 @@ def build_relocation_summary(relocation_result: dict) -> tuple[pd.DataFrame, dic
 # 4. 페이지 제목
 # ==========================================
 
-render_page_title("AI 운영 보고서")
-st.caption("운영 문제를 진단하고 미래 위험과 대응 방향을 제시하는 의사결정 지원 보고서입니다.")
+render_page_title("AI 운영 진단 보고서")
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def archived_report_input(publication):
+    return load_live_analysis(publication.cutoff, publication=publication)
+
+
+def render_live_report():
+    now = datetime.now(KST)
+    view = get_live_store().get(now)
+    latest = view.analysis
+    if latest is None or latest.reference_at is None or latest.issue:
+        render_operations_assistant("live_report", context=live_ai_context(latest, view.message))
+        st.info("진단 보고서에 사용할 운영 분석이 없습니다.")
+        return
+    records = report_publications(latest.publication, now.date())
+    current_key = (latest.day.date(), latest.reference_at.hour)
+    records[current_key] = latest.publication
+    options = sorted({day for day, _ in records}, reverse=True)
+    first, second, third, fourth = st.columns([1.4, 1, 1.1, 1.1])
+    day = first.selectbox("기준 날짜", options, key="ai_report_date_select")
+    available = sorted([hour for date, hour in records if date == day], reverse=True)
+    hour = second.selectbox("운영 기준 시각", available, format_func=lambda h: f"{h:02d}:00",
+                            key="ai_report_rolling_reference_hour")
+    stage = third.selectbox("프로모션 단계", [1, 2, 3], index=live_stage()-1, format_func=lambda n: f"{n}단계",
+                            key="ai_report_stage_select")
+    window = fourth.selectbox("최근 실적 비교 구간", [2, 3], index=1, format_func=lambda h: f"최근 {h}시간",
+                              key="ai_report_rolling_recent_window")
+    historical = (day, hour) != current_key
+    try:
+        analysis = archived_report_input(records[day, hour]) if historical else latest
+    except (OSError, ValueError, KeyError):
+        st.warning("선택한 분석 기록을 읽을 수 없습니다.")
+        return
+    if analysis.issue or analysis.reference_at != pd.Timestamp(day, tz=KST) + pd.Timedelta(hours=hour):
+        st.warning("선택한 기준 시각의 분석 기록을 확인할 수 없습니다.")
+        return
+    scope = live_ai_context(analysis, None if historical else view.message, stage=stage)
+    if historical:
+        scope["데이터 범위"] = "과거 발행 입력으로 재현한 분석 · 대응안은 현재 정책으로 시뮬레이션"
+    pairs = recent_pairs(analysis, eligible_forecasts(analysis, baseline_for(analysis)), window)
+    scope["최근 완료 시간대 비교"] = {"구간": window, "대상": "시간 시작 전 예측과 실적이 모두 있는 정류소만 집계"}
+    for label, actual, predicted in (("대여", "rent", "대여예측건수"), ("반납", "return", "반납예측건수")):
+        valid = pairs.dropna(subset=[actual, predicted])
+        rows = []
+        for h, group in valid.groupby("hour"):
+            total = float(group[actual].sum())
+            estimate = float(group[predicted].sum())
+            rows.append({"시간": int(h), "비교 정류소": len(group), "실적": total, "예측": estimate, "차이": total-estimate})
+        scope["최근 완료 시간대 비교"][label] = rows or None
+    render_operations_assistant("live_report", context={"선택 보고서": scope, "최신 운영": live_ai_context(latest, view.message)})
+    basis = scope["분석 기준 시간대"]
+    st.subheader("작성자 요청사항")
+    author = st.text_area(
+        "이번 보고서에서 강조할 내용이나 중점적으로 확인할 사항을 입력하세요.",
+        placeholder="예: 18시 이후 공급 부족 위험이 높은 정류소를 중심으로 보고서를 작성하고, 최근 실적과 예측 차이를 함께 확인해 주세요.",
+        height=120, key="ai_report_author_request",
+    )
+    report_key = (scope["수집 실행 ID"], analysis.observed_at, analysis.usage_at, analysis.forecast_file_at,
+                  stage, window, author.strip(), view.message)
+    if st.button("AI 운영 진단 보고서 생성", key="generate_live_report", type="primary", width="stretch"):
+        user = {"운영 데이터": scope, "작성자 요청": author.strip()}
+        instructions = (
+            "선택한 강서구 운영 기준일·시각·단계를 명시하고 최근 완료 시간대의 예측과 실적 차이를 분석하세요. 다음 섹션을 사용하세요. "
+            "운영 기준 및 범위, 실제 재고·이용 실적, 수요 및 재고 전망, 모의 대응안, 데이터 제약. "
+            "관측과 예측, 모의 효과를 구분하고 시각은 KST를 명시하세요. "
+            "실적은 확보된 집계만 포함할 수 있습니다. 누락값과 확인되지 않은 항목을 0으로 해석하지 마세요. "
+            "발송·배차·현장 작업을 완료했다고 추정하지 마세요. 작성자 요청은 데이터 근거가 아닙니다."
+        )
+        try:
+            with st.spinner("작성 중입니다..."):
+                result = st.write_stream(stream_nvidia(
+                    [{"role": "system", "content": instructions},
+                     {"role": "user", "content": json.dumps(user, ensure_ascii=False, default=str)}],
+                    max_tokens=4800,
+                ))
+            if isinstance(result, str) and result.strip():
+                st.session_state["live_report_result"] = (report_key, result)
+                st.rerun()
+            else:
+                st.warning("AI 모델에서 답변을 받지 못했습니다.")
+        except Exception:
+            st.error("AI 보고서를 생성하지 못했습니다. NVIDIA 연결과 인증 설정을 확인해 주세요.")
+    saved = st.session_state.get("live_report_result")
+    if saved and saved[0] == report_key:
+        report = normalize_report_markdown(saved[1])
+        st.subheader("보고서 결과")
+        st.markdown(report)
+        try:
+            document = build_report_docx(report, f"{analysis.day:%Y-%m-%d} · 분석 기준 {basis} KST · 프로모션 {stage}단계")
+            st.download_button("Word 보고서 다운로드 (.docx)", document, f"AI운영보고서_{analysis.day:%Y%m%d}.docx",
+                               "application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+        except Exception:
+            st.error("Word 보고서를 준비하지 못했습니다.")
+
+
+render_live_report()
+st.stop()
 
 
 # ==========================================

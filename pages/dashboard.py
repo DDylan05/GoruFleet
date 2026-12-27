@@ -1,6 +1,4 @@
 
-import os
-
 import streamlit as st
 import pandas as pd
 import numpy as np
@@ -12,6 +10,7 @@ from html import escape as html_escape
 from utils.operations_assistant import render_operations_assistant
 from utils.page_header import render_page_title
 from utils.kakao_station_map import render_kakao_station_map, render_priority_station_list
+from utils.promotion_map import get_kakao_map_js_key
 from utils.suspect_usage import get_suspect_raw_source_signature, load_suspect_usage_from_raw_od
 
 
@@ -167,17 +166,6 @@ def render_compact_detail_heading(label: str):
         f'<p class="detail-section-title">{html_escape(label)}</p>',
         unsafe_allow_html=True,
     )
-
-
-def get_kakao_map_js_key():
-    """환경변수 또는 Streamlit secrets에서 카카오 지도 JavaScript 키를 읽는다."""
-    key = os.getenv("KAKAO_MAP_JAVASCRIPT_KEY", "").strip()
-    if key:
-        return key
-    try:
-        return str(st.secrets["KAKAO_MAP_JAVASCRIPT_KEY"]).strip()
-    except Exception:
-        return ""
 
 
 def build_dashboard_marker_data(map_data: pd.DataFrame) -> list[dict]:
@@ -424,6 +412,11 @@ def load_data(
     return operations, stations
 
 
+with st.expander("1.0 사전 분석 도구"):
+    st.page_link("pages/operations.py", label="사전 정류소별 운영 분석")
+    st.page_link("pages/promotion.py", label="사전 프로모션 결과")
+    st.page_link("pages/relocation.py", label="사전 재배치 계획")
+
 try:
     operations_path = get_latest_operations_path()
     operations_stat = operations_path.stat()
@@ -512,12 +505,10 @@ def sync_dashboard_recent_window() -> None:
 
 recent_window_hours = int(st.session_state[shared_recent_window_key])
 
-title_col, district_col, date_col, hour_col = st.columns(
-    [2.0, 0.9, 1.0, 1.0]
-)
+title_col, district_col, date_col, hour_col = st.columns([2.5, 0.9, 1.0, 1.0])
 
 with title_col:
-    render_page_title("운영 대시보드")
+    render_page_title("사전 운영 시뮬레이션")
 
 with district_col:
     st.markdown("**행정구 선택**")

@@ -1,0 +1,124 @@
+"""Read and compare operating days without changing the current live analysis."""
+from datetime import datetime, timedelta
+
+import pandas as pd
+import plotly.graph_objects as go
+import streamlit as st
+
+from utils.live_dashboard_data import read_dashboard_window
+from utils.live_data_probe import KST
+from utils.live_operations import LiveOperationsError, load_neon_database_url
+from utils.live_analysis import load_operating_stations
+from utils.live_views import TOP_LEGEND, format_count, format_time, get_live_store, live_ai_context, station_label
+from utils.operations_assistant import render_operations_assistant
+from utils.page_header import render_page_title
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def history_window(database_url, start, end):
+    return read_dashboard_window(database_url, start, end)
+
+
+def build_history_table(data, dates, station_id, hours):
+    events, slots = data["events"], data["slots"]
+    if station_id is not None:
+        events = events.loc[events["station_id"].eq(station_id)]
+    stock = data["stock"].assign(day=data["stock"]["observed_at"].dt.date)
+    stock = stock.loc[stock["observed_at"].dt.hour.eq(stock["day"].map(hours))]
+    slots = slots.loc[slots["hour"].eq(slots["day"].map(hours))]
+    latest_times = stock.groupby("day")["observed_at"].transform("max")
+    stock = stock.loc[stock["observed_at"].eq(latest_times)]
+    if station_id is not None:
+        stock = stock.loc[stock["station_id"].eq(station_id)]
+    summary = pd.DataFrame(index=pd.Index(dates, name="운영 기준일"))
+    summary["기준 시간대"] = [f"{hours[day]:02d}:00" for day in dates]
+    totals = events.loc[events["hour"].eq(events["day"].map(hours))].groupby("day")[["rent", "return"]].sum(min_count=1)
+    summary = summary.join(totals.rename(columns={"rent": "실제 대여", "return": "실제 반납"}))
+    summary["수집 시간대"] = slots.groupby("day")["hour"].nunique().reindex(summary.index).fillna(0).astype(int)
+    summary["최신 관측 재고"] = stock.groupby("day")["bike_count"].sum(min_count=1)
+    summary["재고 관측 시각"] = stock.groupby("day")["observed_at"].max().map(format_time)
+    return summary.reset_index(), events
+
+
+def render_history():
+    st.markdown("<style>.st-key-history_heading h1 {font-size:clamp(1.3rem,2.2vw,2.5rem)!important;white-space:nowrap}</style>", unsafe_allow_html=True)
+    title, primary, first_time, comparison, second_time, station_filter = st.columns(
+        [2.25, 1.12, .85, 1.12, .85, 1.7], vertical_alignment="center", gap="small",
+    )
+    with title.container(key="history_heading"):
+        render_page_title("운영 이력 분석")
+    now = datetime.now(KST)
+    dates = [now.date() - timedelta(days=offset) for offset in range(7)]
+    try:
+        data = history_window(load_neon_database_url(), dates[-1], dates[0])
+    except LiveOperationsError:
+        st.warning("운영 이력을 읽으려면 Neon 연결 설정을 확인해 주세요.")
+        render_operations_assistant("live_history", context={"데이터 범위": "운영 이력 · 미조회"})
+        return
+    except Exception:
+        st.warning("최근 7일 운영 이력을 읽지 못했습니다.")
+        render_operations_assistant("live_history", context={"데이터 범위": "운영 이력 · 미조회"})
+        return
+
+    dates_with_events = set(data["events"]["day"]) | set(data["slots"]["day"])
+    default = next((date for date in dates if date in dates_with_events), dates[0])
+    selected = primary.selectbox("조회일", dates, index=dates.index(default), key="history_primary_day")
+    compare_options = [date for date in dates if date != selected]
+    compare_default = next((index for index, date in enumerate(compare_options) if date in dates_with_events), 0)
+    compare = comparison.selectbox("비교일", compare_options, index=compare_default, key="history_compare_day")
+    stock_ids = data["stock"].loc[data["stock"]["observed_at"].dt.date.isin(dates), "station_id"]
+    ids = sorted(set(data["events"]["station_id"]) | set(stock_ids))
+    labels = load_operating_stations().set_index("대여소_ID")["대여소명"].to_dict()
+    station = station_filter.selectbox("정류소", [None, *ids],
+                                       format_func=lambda value: station_label(value, labels) if value else "강서구 전체",
+                                       key="history_station")
+    available = data["events"].loc[data["events"]["day"].eq(selected), "hour"]
+    default_hour = int(available.max()) if not available.empty else now.hour
+    hours = list(range(24))
+    first = first_time.selectbox("조회 시간대", hours, index=default_hour, format_func=lambda h: f"{h:02d}:00",
+                                 key="history_primary_hour")
+    second = second_time.selectbox("비교 시간대", hours, index=default_hour, format_func=lambda h: f"{h:02d}:00",
+                                   key="history_compare_hour")
+    selected_hours = {day: second if day == compare else first for day in dates}
+    summary, events = build_history_table(data, dates, station, selected_hours)
+    row = summary.set_index("운영 기준일").loc[selected]
+    cards = st.columns(4)
+    other = summary.set_index("운영 기준일").loc[compare]
+    for card, field, unit in zip(cards, ("실제 대여", "실제 반납", "최신 관측 재고", "수집 시간대"), ("건", "건", "대", "/1"), strict=True):
+        card.metric(field, format_count(row[field], unit))
+        card.caption(f"비교일 {second:02d}시 · {format_count(other[field], unit)}")
+    view = get_live_store().get(now)
+    context = live_ai_context(view.analysis, view.message)
+    context["선택 이력"] = {"정류소": station or "강서구 전체", "조회일": str(selected), "비교일": str(compare),
+                            "조회 실적": row.to_dict(), "비교 실적": other.to_dict()}
+    render_operations_assistant("live_history", context=context)
+    st.subheader("시간대별 실적 비교")
+    by_date = {day: events.loc[events["day"].eq(day)].groupby("hour")[["rent", "return"]].sum(min_count=1).reindex(range(24))
+               for day in (selected, compare)}
+    peak = pd.concat(by_date.values()).max().max()
+    shared_scale = [0, max(1, float(peak) * 1.1)] if pd.notna(peak) else [0, 1]
+    for area, (field, label, colors) in zip(st.columns(2),
+            (("rent", "대여", ("#447DB8", "#E68A32")), ("return", "반납", ("#269B83", "#E56D63"))), strict=True):
+        chart = go.Figure()
+        for date, color in zip((selected, compare), colors, strict=True):
+            if first != second or date == selected:
+                chart.add_vline(x=selected_hours[date], line_color=color if first != second else "#64748B",
+                                line_width=2, line_dash="solid")
+            by_hour = by_date[date]
+            if by_hour[field].notna().any():
+                chart.add_scatter(x=by_hour.index, y=by_hour[field], name=f"{date:%m-%d}",
+                                  line={"color": color, "dash": "solid"}, mode="lines+markers", connectgaps=False)
+        if chart.data:
+            chart.update_layout(title=f"실제 {label}", hovermode="x unified", height=355,
+                                xaxis={"title": "시간대", "range": [-.5, 23.5],
+                                       "tickvals": list(range(0, 24, 3)), "ticktext": [f"{h:02d}:00" for h in range(0, 24, 3)]},
+                                yaxis={"title": "이용 건수", "range": shared_scale, "tickformat": "d"},
+                                legend=TOP_LEGEND)
+            area.plotly_chart(chart, key=f"live_history_comparison_{field}")
+        else:
+            area.info(f"선택한 두 날짜의 {label} 실적을 확인하지 못했습니다.")
+    st.subheader("최근 7일 운영 기록")
+    st.dataframe(summary.drop(columns="재고 관측 시각"), hide_index=True)
+
+
+render_history()

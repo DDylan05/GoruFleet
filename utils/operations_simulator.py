@@ -347,11 +347,22 @@ def prepare_initial_inventory(prediction_df: pd.DataFrame, snapshot_df: pd.DataF
     return initial[["대여소_ID", "초기재고"]]
 
 
+def quantize_demand(values: pd.Series) -> pd.Series:
+    """Apply the existing nonnegative half-up rounding rule."""
+    return np.floor(values.clip(lower=0) + 0.5).astype(int)
+
+
+def apply_hourly_demand(stock: int, rental: int, returns: int) -> tuple[int, int, int]:
+    """Return served rentals, unmet rentals and ending stock, in that order."""
+    served = min(rental, stock)
+    return served, rental - served, stock - served + returns
+
+
 def simulate_inventory(prediction_df: pd.DataFrame, initial_inventory_df: pd.DataFrame) -> pd.DataFrame:
     """대여를 먼저 처리하고 반납을 반영해 시간대별 재고를 계산한다."""
     pred = prediction_df.copy()
-    pred["대여수요_정수"] = np.floor(pred["대여예측건수"].clip(lower=0) + 0.5).astype(int)
-    pred["반납량_정수"] = np.floor(pred["반납예측건수"].clip(lower=0) + 0.5).astype(int)
+    pred["대여수요_정수"] = quantize_demand(pred["대여예측건수"])
+    pred["반납량_정수"] = quantize_demand(pred["반납예측건수"])
     pred["_시뮬레이션시각"] = pred["기준_날짜"] + pd.to_timedelta(pred["기준_시간대"], unit="h")
 
     initial = initial_inventory_df.set_index("대여소_ID")["초기재고"].to_dict()
@@ -375,8 +386,7 @@ def simulate_inventory(prediction_df: pd.DataFrame, initial_inventory_df: pd.Dat
         for row in station_data.to_dict("records"):
             rental = int(row["대여수요_정수"])
             returns = int(row["반납량_정수"])
-            expected_served_rental = min(rental, stock)
-            ending_stock = stock - expected_served_rental + returns
+            expected_served_rental, unmet_rental, ending_stock = apply_hourly_demand(stock, rental, returns)
 
             rows.append({
                 "기준_날짜": row["기준_날짜"],
@@ -389,7 +399,7 @@ def simulate_inventory(prediction_df: pd.DataFrame, initial_inventory_df: pd.Dat
                 "예상_충족대여량": expected_served_rental,
                 "시작재고": stock,
                 "종료재고": ending_stock,
-                "예상_미충족대여수요": rental - expected_served_rental,
+                "예상_미충족대여수요": unmet_rental,
                 })
             stock = ending_stock
 
@@ -418,11 +428,15 @@ def calculate_inventory_bounds(
     history_days: int = HISTORY_DAYS,
     min_stock: int = MIN_STOCK,
     min_range_width: int = MIN_RANGE_WIDTH,
+    *,
+    history_reference: pd.Timestamp | None = None,
+    report_hours: range | None = None,
 ) -> pd.DataFrame:
     """IFI로 목표 만족률을 정하고 과거 시간대 재고 분포로 상하한을 산출한다."""
-    first = inventory_result.sort_values(["기준_날짜", "기준_시간대"]).iloc[0]
-    forecast_start = first["기준_날짜"] + pd.Timedelta(hours=int(first["기준_시간대"]))
-    history = select_recent_history(history_df, forecast_start, history_days)
+    if history_reference is None:
+        first = inventory_result.sort_values(["기준_날짜", "기준_시간대"]).iloc[0]
+        history_reference = first["기준_날짜"] + pd.Timedelta(hours=int(first["기준_시간대"]))
+    history = select_recent_history(history_df, history_reference, history_days)
     history["시간"] = history["기준시각"].dt.hour
 
     ifi = inventory_result.groupby(["기준_날짜", "대여소_ID"])["종료재고"].agg(
@@ -446,7 +460,7 @@ def calculate_inventory_bounds(
         for key, group in history.groupby(["정류소_ID", "시간"])
     }
     hours_by_date = {
-        day: sorted(group["기준_시간대"].unique().tolist())
+        day: report_hours if report_hours is not None else sorted(group["기준_시간대"].unique().tolist())
         for day, group in inventory_result.groupby("기준_날짜")
     }
 
@@ -480,6 +494,41 @@ def calculate_inventory_bounds(
     return pd.DataFrame(rows)
 
 
+def classify_inventory_imbalance(
+    result: pd.DataFrame, *, closing_column: str, valid: pd.Series, group_keys: list[str],
+) -> pd.DataFrame:
+    """Classify stock against its bounds and apply the existing dense ranking."""
+    result = result.copy()
+    closing = result[closing_column]
+    result["부족량"] = (result["하한재고"] - closing).clip(lower=0)
+    result["초과량"] = (closing - result["상한재고"]).clip(lower=0)
+    result["운영상태"] = "범위 산출 불가"
+    result.loc[valid, "운영상태"] = "적정"
+    result.loc[valid & (closing < result["하한재고"]), "운영상태"] = "공급부족"
+    result.loc[valid & (closing > result["상한재고"]), "운영상태"] = "공급과잉"
+
+    # 기존 노트북과 동일하게 날짜·시간대별 부족량/초과량 내림차순 dense rank를 부여한다.
+    result["부족우선순위"] = np.nan
+    result["초과우선순위"] = np.nan
+
+    shortage_mask = result["운영상태"].eq("공급부족")
+    surplus_mask = result["운영상태"].eq("공급과잉")
+
+    shortage_rank = (
+        result.loc[shortage_mask]
+        .groupby(group_keys)["부족량"]
+        .rank(method="dense", ascending=False)
+    )
+    surplus_rank = (
+        result.loc[surplus_mask]
+        .groupby(group_keys)["초과량"]
+        .rank(method="dense", ascending=False)
+    )
+    result.loc[shortage_rank.index, "부족우선순위"] = shortage_rank
+    result.loc[surplus_rank.index, "초과우선순위"] = surplus_rank
+    return result
+
+
 def create_operations_result(
     prediction_df: pd.DataFrame,
     history_df: pd.DataFrame,
@@ -493,34 +542,10 @@ def create_operations_result(
     inventory = simulate_inventory(prediction_df, initial)
     bounds = calculate_inventory_bounds(inventory, history_df, history_days, min_stock, min_range_width)
     result = inventory.merge(bounds, on=["기준_날짜", "대여소_ID", "기준_시간대"], how="left", validate="one_to_one")
-
-    valid = result["범위상태"].eq("예비 범위")
-    result["부족량"] = (result["하한재고"] - result["종료재고"]).clip(lower=0)
-    result["초과량"] = (result["종료재고"] - result["상한재고"]).clip(lower=0)
-    result["운영상태"] = "범위 산출 불가"
-    result.loc[valid, "운영상태"] = "적정"
-    result.loc[valid & (result["종료재고"] < result["하한재고"]), "운영상태"] = "공급부족"
-    result.loc[valid & (result["종료재고"] > result["상한재고"]), "운영상태"] = "공급과잉"
-
-    # 기존 노트북과 동일하게 날짜·시간대별 부족량/초과량 내림차순 dense rank를 부여한다.
-    result["부족우선순위"] = np.nan
-    result["초과우선순위"] = np.nan
-
-    shortage_mask = result["운영상태"].eq("공급부족")
-    surplus_mask = result["운영상태"].eq("공급과잉")
-
-    shortage_rank = (
-        result.loc[shortage_mask]
-        .groupby(["기준_날짜", "기준_시간대"])["부족량"]
-        .rank(method="dense", ascending=False)
+    result = classify_inventory_imbalance(
+        result, closing_column="종료재고", valid=result["범위상태"].eq("예비 범위"),
+        group_keys=["기준_날짜", "기준_시간대"],
     )
-    surplus_rank = (
-        result.loc[surplus_mask]
-        .groupby(["기준_날짜", "기준_시간대"])["초과량"]
-        .rank(method="dense", ascending=False)
-    )
-    result.loc[shortage_rank.index, "부족우선순위"] = shortage_rank
-    result.loc[surplus_rank.index, "초과우선순위"] = surplus_rank
 
     return result[RESULT_COLUMNS].sort_values(
         ["기준_날짜", "기준_시간대", "대여소_ID"]

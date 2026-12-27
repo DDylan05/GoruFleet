@@ -7,6 +7,9 @@ __pycache__/
 
 # API 키 및 비밀 정보
 .streamlit/secrets.toml
+.streamlit/secrets
+.streamlit/secrets*.toml
+.vercel/
 
 # 로컬 환경 파일
 .env
@@ -14,10 +17,24 @@ __pycache__/
 
 # 학습 모델
 models/
+*.joblib
+*.pkl
+*.pickle
+*.onnx
+outputs/vercel-collector*/
+outputs/neon_cutover/
+*.dump
+outputs/prediction_results/weather_candidate/scheduled/
+outputs/prediction_results/weather_candidate/baseline/
+outputs/prediction_results/weather_candidate/cases/
+.ipynb_checkpoints/
+# 로컬 API 검증 과정에서 연결 정보가 기록된 노트북
+/3일차 데이터 수집 저장.ipynb
+/4일차 전처리 및 집계.ipynb
+/7일차 최종 수요예측 모델학습.ipynb
 
 # 원천 OD 데이터: 최종 기준일만 유지
 data/daily_data/*.csv
-!data/daily_data/tpss_bcycl_od_statnhm_20261107.csv
 
 # 이전 테스트 결과
 outputs/operation_results/operations_result_20261025.csv
@@ -26,3 +43,17 @@ outputs/prediction_results/demand_forecast_20261030.csv
 
 # 개발 환경 설정
 .vscode/
+
+# Release includes the station cohort, not the locally generated results.
+/outputs/*
+!/outputs/station_ids_v2.csv
+/*.ipynb
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+*.backup
+*.log
+*.pem
+*.key
+/public_demo/*.tmp

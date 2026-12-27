@@ -9,14 +9,20 @@ import argparse
 import csv
 import getpass
 import json
+import logging
 import math
 import os
+import re
 import time
 import tomllib
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
+from http.client import IncompleteRead
 from pathlib import Path
+from socket import EAI_AGAIN, gaierror
 from typing import Callable
+from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 from urllib.request import urlopen
 
@@ -24,10 +30,32 @@ KST = timezone(timedelta(hours=9))
 ROOT = Path(__file__).resolve().parents[1]
 MASTER = ROOT / "data" / "서울시 따릉이대여소 마스터 정보.csv"
 BASE = "http://openapi.seoul.go.kr:8088"
+BIKE_LIST_PAGE_SIZE = 1000
+BIKE_LIST_MAX_PAGES = 20
+logger = logging.getLogger(__name__)
 
 
 class FeedError(RuntimeError):
     """The feed did not establish a complete, usable response."""
+
+    def __init__(
+        self, message: str, *, retryable: bool = False, rate_limited: bool = False,
+        retry_after: float | None = None,
+    ):
+        super().__init__(message)
+        self.retryable = retryable
+        self.rate_limited = rate_limited
+        self.retry_after = retry_after
+
+
+class PageCountChanged(FeedError):
+    """A paginated response must be discarded and fetched again from page one."""
+
+    def __init__(self, page_start: int, expected: int, reported: int):
+        super().__init__("페이지 조회 도중 전체 건수 변경: 불완전 수집으로 처리", retryable=True)
+        self.page_start = page_start
+        self.expected = expected
+        self.reported = reported
 
 
 def now_kst() -> datetime:
@@ -48,11 +76,43 @@ def request_json(url: str) -> dict:
     try:
         with urlopen(url, timeout=30) as response:
             result = json.load(response)
+    except HTTPError as exc:
+        with exc:
+            status = exc.code
+            delay = _retry_after_seconds(exc.headers.get("Retry-After") if exc.headers else None)
+        raise FeedError(
+            f"API HTTP 오류 ({status})",
+            retryable=status in {408, 429, 500, 502, 503, 504},
+            rate_limited=status == 429,
+            retry_after=delay,
+        ) from None
+    except (URLError, OSError, IncompleteRead) as exc:
+        reason = exc.reason if isinstance(exc, URLError) else exc
+        retryable = isinstance(reason, (TimeoutError, ConnectionError, IncompleteRead)) or (
+            isinstance(reason, gaierror) and reason.errno == EAI_AGAIN
+        )
+        raise FeedError(
+            "API 연결 실패 (URL 및 인증키 비공개)", retryable=retryable
+        ) from None
     except Exception:
         raise FeedError("API 연결 또는 응답 파싱 실패 (URL 및 인증키 비공개)") from None
     if not isinstance(result, dict):
         raise FeedError("API 응답이 JSON 객체가 아닙니다.")
     return result
+
+
+def _retry_after_seconds(value: str | None) -> float | None:
+    if not value:
+        return None
+    try:
+        if value.isascii() and value.isdecimal():
+            return float(int(value))
+        until = parsedate_to_datetime(value)
+        if until.tzinfo is None:
+            until = until.replace(tzinfo=timezone.utc)
+        return max(0.0, (until - datetime.now(timezone.utc)).total_seconds())
+    except (ValueError, TypeError, OverflowError):
+        return None
 
 
 @dataclass
@@ -92,7 +152,14 @@ def fetch_all(
             return Batch([], 0, True, now_kst())
         if code != "INFO-000":
             # No arbitrary upstream message: may contain sensitive request details.
-            raise FeedError(f"API 정상 응답이 아님 ({code if code in ['INFO-200', 'ERROR-300', 'ERROR-301', 'ERROR-310', 'ERROR-331', 'ERROR-332', 'ERROR-333', 'ERROR-334', 'ERROR-335', 'ERROR-336', 'ERROR-500', 'ERROR-600', 'ERROR-601'] else '기타'})")
+            safe_code = code if code in [
+                "INFO-200", "ERROR-300", "ERROR-301", "ERROR-310", "ERROR-331", "ERROR-332",
+                "ERROR-333", "ERROR-334", "ERROR-335", "ERROR-336", "ERROR-500", "ERROR-600", "ERROR-601",
+            ] else "기타"
+            raise FeedError(
+                f"API 정상 응답이 아님 ({safe_code})",
+                retryable=safe_code in {"ERROR-500", "ERROR-600"},
+            )
         try:
             total = int(service_data["list_total_count"])
         except (KeyError, ValueError, TypeError):
@@ -102,7 +169,7 @@ def fetch_all(
         if expected is None:
             expected = total
         if expected != total:
-            raise FeedError("페이지 조회 도중 전체 건수 변경: 불완전 수집으로 처리")
+            raise PageCountChanged(start, expected, total)
         page = service_data.get("row", [])
         if not isinstance(page, list) or not all(isinstance(row, dict) for row in page):
             raise FeedError("데이터 행 형식 불일치")
@@ -112,6 +179,120 @@ def fetch_all(
         if len(rows) == total:
             return Batch(rows, total, total == 0, now_kst())
     raise FeedError("페이지 제한으로 전체 수집 미완료")
+
+
+@dataclass(frozen=True)
+class BikeStockSnapshot:
+    observed_at: datetime
+    page_sizes: tuple[int, ...]
+    unique_station_count: int
+    duplicate_rows: int
+    duplicate_station_ids: tuple[str, ...]
+    conflicting_station_ids: tuple[str, ...]
+    invalid_rows: int
+    stocks: dict[str, int]
+    unconfirmed_station_ids: tuple[str, ...]
+
+    def matched_rows(self) -> list[tuple[datetime, str, int]]:
+        return [(self.observed_at, station_id, count) for station_id, count in self.stocks.items()]
+
+
+def fetch_bike_stock_snapshot(
+    key: str,
+    station_ids: set[str],
+    *,
+    max_pages: int = BIKE_LIST_MAX_PAGES,
+    getter: Callable[[str], dict] = request_json,
+    history_at: datetime | None = None,
+) -> BikeStockSnapshot:
+    """Collect a current or hourly historical Seoul stock snapshot."""
+    if not key or isinstance(max_pages, bool) or not isinstance(max_pages, int) or max_pages < 1:
+        raise ValueError("인증키와 1 이상의 페이지 상한을 지정하세요.")
+
+    seen: set[str] = set()
+    counts: dict[str, set[int]] = {}
+    duplicate_ids: set[str] = set()
+    duplicates = invalid = 0
+    page_sizes: list[int] = []
+    service_name, response_name, suffix = "bikeList", "rentBikeStatus", ""
+    if history_at is not None:
+        if history_at.utcoffset() is None:
+            raise ValueError("과거 재고 기준 시각에 시간대가 필요합니다.")
+        history_at = history_at.astimezone(KST)
+        if history_at.minute or history_at.second or history_at.microsecond:
+            raise ValueError("과거 재고는 KST 정각을 지정하세요.")
+        service_name, response_name, suffix = "bikeListHist", "getStationListHist", f"/{history_at:%Y%m%d%H}/"
+    endpoint = f"{BASE}/{quote(key, safe='')}/json/{service_name}"
+    for page_no in range(1, max_pages + 1):
+        end = page_no * BIKE_LIST_PAGE_SIZE
+        start = end - BIKE_LIST_PAGE_SIZE + 1
+        try:
+            payload = getter(f"{endpoint}/{start}/{end}{suffix}")
+        except FeedError as exc:
+            raise FeedError(f"{service_name} {page_no}페이지 호출 실패: {exc}", retryable=exc.retryable,
+                            rate_limited=exc.rate_limited, retry_after=exc.retry_after) from None
+        if not isinstance(payload, dict):
+            raise FeedError(f"{service_name} {page_no}페이지 응답 형식 불일치")
+        service = payload.get(response_name, payload)
+        status = service.get("RESULT") if isinstance(service, dict) else None
+        code = status.get("CODE") if isinstance(status, dict) else None
+        if history_at is not None and code == "INFO-200" and page_no == 1:
+            break
+        if code != "INFO-000":
+            # INFO-200 is ambiguous after a full page: only a normal short
+            # page establishes that a snapshot is complete.
+            safe_code = code if isinstance(code, str) and re.fullmatch(r"(INFO|ERROR)-\d{3}", code) else "기타"
+            raise FeedError(f"{service_name} {page_no}페이지 정상 응답 아님 ({safe_code})")
+        page = service.get("row")
+        if not isinstance(page, list) or len(page) > BIKE_LIST_PAGE_SIZE or not all(isinstance(row, dict) for row in page):
+            raise FeedError(f"{service_name} {page_no}페이지 행 형식 또는 페이지 크기 불일치")
+        # bikeList reports the count for this page, rather than the citywide total.
+        # Check it against the returned rows, but use the row count to terminate.
+        reported = str(service.get("list_total_count", "")).strip()
+        if not reported.isascii() or not reported.isdecimal() or int(reported) != len(page):
+            raise FeedError(f"{service_name} {page_no}페이지 보고 건수와 수집 건수 불일치")
+
+        page_sizes.append(len(page))
+        seen_before = len(seen)
+        duplicates_before = duplicates
+        for row in page:
+            if history_at is not None and str(row.get("stationDt", "")).strip() != f"{history_at:%Y%m%d%H}":
+                raise FeedError("bikeListHist 응답 시각이 요청한 시간대와 다릅니다.")
+            station = str(row.get("stationId") or "").strip()
+            if not station:
+                invalid += 1
+                continue
+            if station in seen:
+                duplicates += 1
+                duplicate_ids.add(station)
+            seen.add(station)
+            count = str(row.get("parkingBikeTotCnt", "")).strip()
+            if count.isascii() and count.isdecimal():
+                counts.setdefault(station, set()).add(int(count))
+            else:
+                invalid += 1
+
+        if duplicates > duplicates_before:
+            logger.warning("%s %d페이지 중복 행 %d건", service_name, page_no, duplicates - duplicates_before)
+        if len(page) == BIKE_LIST_PAGE_SIZE and len(seen) == seen_before:
+            raise FeedError(f"{service_name} {page_no}페이지 신규 정류소가 없어 수집을 중단합니다.")
+        if len(page) < BIKE_LIST_PAGE_SIZE:
+            break
+    else:
+        raise FeedError(f"{service_name} 페이지 상한({max_pages})에 도달해 수집을 완료하지 못했습니다.")
+
+    conflicts = sorted(station for station, values in counts.items() if len(values) > 1)
+    if conflicts:
+        logger.warning("%s 재고 수량 충돌 %d개 정류소를 미확인으로 처리", service_name, len(conflicts))
+    stocks = {
+        station: next(iter(counts[station]))
+        for station in sorted(station_ids & counts.keys())
+        if len(counts[station]) == 1
+    }
+    return BikeStockSnapshot(
+        history_at if history_at is not None else now_kst(), tuple(page_sizes), len(seen), duplicates, tuple(sorted(duplicate_ids)),
+        tuple(conflicts), invalid, stocks, tuple(sorted(station_ids - stocks.keys())),
+    )
 
 
 def parse_time(value: object) -> datetime | None:
@@ -264,8 +445,19 @@ def run_probe(key: str, target: set[str], hours: int, repeat: int, interval: int
             except FeedError as exc:
                 print(f"{slot.isoformat()}: {exc}", flush=True)
         try:
-            stock = fetch_all(key, "bikeList", "rentBikeStatus")
-            print(json.dumps(summarize_stock(stock, target), ensure_ascii=False, indent=2), flush=True)
+            stock = fetch_bike_stock_snapshot(key, target)
+            print(json.dumps({
+                "조회 시각": stock.observed_at.isoformat(),
+                "페이지별 수집 건수": stock.page_sizes,
+                "전체 고유 정류소": stock.unique_station_count,
+                "마스터 대상 정류소": len(target),
+                "정상 재고 확인 정류소": len(stock.stocks),
+                "재고 미확인 정류소": len(stock.unconfirmed_station_ids),
+                "확인된 대상 재고 합계": sum(stock.stocks.values()),
+                "중복": stock.duplicate_rows,
+                "잘못된 값": stock.invalid_rows,
+                "주의": "수집 시각 기준. 재고 미확인 정류소는 미확인으로 표시.",
+            }, ensure_ascii=False, indent=2), flush=True)
         except FeedError as exc:
             print(f"재고 조회: {exc}", flush=True)
         if poll + 1 < repeat:

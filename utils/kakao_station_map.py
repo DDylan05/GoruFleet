@@ -130,7 +130,9 @@ function loadKakaoSdk(jsKey) {
     const script = document.createElement("script");
     script.id = "dashboard-kakao-map-sdk";
     script.src = "https://dapi.kakao.com/v2/maps/sdk.js?appkey=" + encodeURIComponent(jsKey) + "&autoload=false";
-    script.onerror = () => reject(new Error("카카오 지도 SDK를 불러오지 못했습니다. JavaScript 키와 등록 도메인을 확인해 주세요."));
+    script.onerror = () => reject(new Error(
+      "카카오 지도 SDK 로딩에 실패했습니다. JavaScript 키와 SDK 도메인 등록 주소(" + window.location.origin + ")를 확인해 주세요."
+    ));
     script.onload = () => {
       if (!window.kakao || !window.kakao.maps || typeof window.kakao.maps.load !== "function") {
         reject(new Error("카카오 지도 SDK 초기화에 실패했습니다."));
@@ -156,11 +158,11 @@ function createInfoContent(item) {
   content.className = "station-info";
 
   const title = document.createElement("strong");
-  title.textContent = item.id + " · " + item.status;
+  title.textContent = [item.id, item.name && item.name !== item.id ? item.name : ""].filter(Boolean).join(" ") + " · " + item.status;
   content.appendChild(title);
 
   const stock = document.createElement("div");
-  stock.textContent = "추정 재고: " + formatNumber(item.stock) + "대";
+  stock.textContent = (item.stock_label || "추정 재고") + ": " + (item.stock == null ? "미확인" : formatNumber(item.stock) + "대");
   content.appendChild(stock);
 
   const range = document.createElement("div");
@@ -492,10 +494,9 @@ def render_kakao_station_map(
 
 PRIORITY_LIST_HTML = """
 <div class="priority-list-root">
-    <div class="priority-list-guide">행에 마우스를 올리면 지도에서 위치가 강조되고, 클릭하면 상세 정보가 열립니다.</div>
     <div class="priority-list-table-wrap">
         <div class="priority-list-header">
-            <span>순위</span><span>정류소 / 확인 사유</span><span>현재 재고</span><span>적정 범위</span><span>불균형</span>
+            <span>순위</span><span>정류소</span><span>운영 상태</span><span>현재 재고</span><span>적정 범위</span><span>불균형</span>
         </div>
         <div class="priority-list-rows"></div>
     </div>
@@ -504,16 +505,11 @@ PRIORITY_LIST_HTML = """
 
 PRIORITY_LIST_CSS = """
 .priority-list-root {
-    height: 420px;
+    height: var(--priority-list-height, 420px);
     display: flex;
     flex-direction: column;
     color: var(--st-text-color);
     font-size: 12px;
-}
-.priority-list-guide {
-    padding: 0 0 9px 1px;
-    color: var(--st-secondary-text-color);
-    line-height: 1.45;
 }
 .priority-list-table-wrap {
     min-height: 0;
@@ -525,8 +521,9 @@ PRIORITY_LIST_CSS = """
 .priority-list-header,
 .priority-list-row {
     display: grid;
-    grid-template-columns: 42px minmax(112px, 1.35fr) 76px 86px 74px;
-    column-gap: 7px;
+    grid-template-columns: 8% 28% 17% 15% 18% 14%;
+    box-sizing: border-box;
+    column-gap: 0;
     align-items: center;
 }
 .priority-list-header {
@@ -563,12 +560,12 @@ PRIORITY_LIST_CSS = """
 }
 .priority-list-row:focus-visible { box-shadow: inset 0 0 0 2px var(--st-primary-color); }
 .priority-rank { font-weight: 700; font-variant-numeric: tabular-nums; }
-.priority-station { min-width: 0; text-align: left; }
+.priority-station { min-width: 0; text-align: left; overflow-wrap: anywhere; }
 .priority-station-id { display: block; overflow-wrap: anywhere; font-weight: 650; }
 .priority-reason {
     display: inline-block;
     margin-top: 3px;
-    padding: 1px 5px;
+    padding: 1px 2px;
     border-radius: 4px;
     font-size: 10px;
     line-height: 1.5;
@@ -580,8 +577,7 @@ PRIORITY_LIST_CSS = """
 .priority-empty { padding: 24px 10px; color: var(--st-secondary-text-color); text-align: center; }
 @media (max-width: 620px) {
     .priority-list-header, .priority-list-row {
-        grid-template-columns: 32px minmax(92px, 1.2fr) 64px 72px 64px;
-        column-gap: 4px;
+        column-gap: 0;
         padding-left: 5px;
         padding-right: 5px;
         font-size: 10px;
@@ -621,19 +617,22 @@ function renderPriorityRows(instance, rows) {
     row.type = "button";
     row.className = "priority-list-row";
     row.dataset.stationId = String(item.id);
-    row.setAttribute("aria-label", String(item.id) + " 정류소 상세 보기");
+    row.setAttribute("aria-label", String(item.name || item.id) + " 정류소 상세 보기");
 
     row.appendChild(createPriorityCell("priority-rank", String(item.rank)));
 
     const stationCell = document.createElement("span");
     stationCell.className = "priority-station";
     stationCell.appendChild(createPriorityCell("priority-station-id", String(item.id)));
+    if (item.name && item.name !== item.id) {
+      stationCell.appendChild(createPriorityCell("priority-station-name", String(item.name)));
+    }
     const reason = createPriorityCell(
       "priority-reason " + (item.reason === "공급부족" ? "shortage" : "surplus"),
       String(item.reason)
     );
-    stationCell.appendChild(reason);
     row.appendChild(stationCell);
+    row.appendChild(reason);
 
     row.appendChild(createPriorityCell("priority-number", priorityFormat(item.stock) + "대"));
     const lower = priorityFormat(item.lower);
@@ -648,6 +647,7 @@ function renderPriorityRows(instance, rows) {
 
 export default function (component) {
   const { parentElement, data, setStateValue } = component;
+  parentElement.querySelector(".priority-list-root")?.style.setProperty("--priority-list-height", `${data?.height ?? 420}px`);
   let instance = priorityListInstances.get(parentElement);
 
   if (!instance) {
@@ -746,12 +746,14 @@ def render_priority_station_list(
     hovered_station_id: str | None = None,
     selected_station_id: str | None = None,
     key: str = "dashboard_priority_station_list",
+    height: int = 420,
 ) -> Any:
     """우선 확인 정류소 목록의 마우스 오버와 클릭 상태를 Streamlit으로 전달한다."""
     component = _get_priority_list_component()
     return component(
         data={
             "rows": rows,
+            "height": height,
             "hovered_station_id": hovered_station_id,
             "selected_station_id": selected_station_id,
         },
@@ -763,5 +765,5 @@ def render_priority_station_list(
         on_selected_station_id_change=lambda: None,
         key=key,
         width="stretch",
-        height=420,
+        height=height,
     )

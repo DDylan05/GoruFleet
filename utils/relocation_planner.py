@@ -405,6 +405,23 @@ def create_relocation_plan(
     return plan, supply, demand
 
 
+def build_default_vehicle_selections(assigned_plan_df):
+    """Assign each station to the vehicle moving the most bikes at that station."""
+    selections = {1: {"supply_ids": [], "demand_ids": []}, 2: {"supply_ids": [], "demand_ids": []}}
+    if assigned_plan_df.empty:
+        return selections
+    for station_column, selection_key in (("공급정류소_ID", "supply_ids"), ("수요정류소_ID", "demand_ids")):
+        weights = (
+            assigned_plan_df.groupby([station_column, "차량번호"])["이동수량"]
+            .sum().reset_index()
+            .sort_values([station_column, "이동수량", "차량번호"], ascending=[True, False, True])
+            .drop_duplicates(station_column)
+        )
+        for row in weights.to_dict("records"):
+            selections[int(row["차량번호"])][selection_key].append(str(row[station_column]))
+    return selections
+
+
 def assign_vehicles(plan_df, vehicle_count=2):
     """지정 차량이 있으면 유지하고, 없으면 작업 묶음 수가 적은 차량에 배정한다."""
     if vehicle_count < 1:

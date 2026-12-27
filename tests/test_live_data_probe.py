@@ -1,6 +1,10 @@
 import unittest
 from datetime import datetime
-from utils.live_data_probe import Batch, FeedError, KST, fetch_all, summarize_rent, summarize_stock
+from io import BytesIO
+from unittest.mock import patch
+from urllib.error import HTTPError, URLError
+
+from utils.live_data_probe import Batch, FeedError, KST, fetch_all, request_json, summarize_rent, summarize_stock
 
 SLOT = datetime(2026, 12, 17, 3, tzinfo=KST)
 TARGET = {"ST-A", "ST-B"}
@@ -38,6 +42,30 @@ class ProbeTests(unittest.TestCase):
         with self.assertRaises(FeedError) as ctx:
             fetch_all("TEST_SECRET", "tbCycleRentData", "rentData", getter=lambda _: {"RESULT": {"CODE": "ERROR-300", "MESSAGE": "TEST_SECRET"}})
         self.assertNotIn("TEST_SECRET", str(ctx.exception))
+
+    def test_http_throttling_exposes_safe_retry_metadata(self):
+        url = "http://example.invalid/TEST_SECRET"
+        response = HTTPError(url, 429, "TEST_SECRET", {"Retry-After": "9"}, BytesIO())
+        with patch("utils.live_data_probe.urlopen", side_effect=response):
+            with self.assertRaises(FeedError) as raised:
+                request_json(url)
+        self.assertTrue(raised.exception.retryable)
+        self.assertTrue(raised.exception.rate_limited)
+        self.assertEqual(raised.exception.retry_after, 9)
+        self.assertNotIn("TEST_SECRET", str(raised.exception))
+
+    def test_transport_timeout_is_retryable_without_leaking_request_details(self):
+        with patch("utils.live_data_probe.urlopen", side_effect=URLError(TimeoutError("TEST_SECRET"))):
+            with self.assertRaises(FeedError) as raised:
+                request_json("http://example.invalid")
+        self.assertTrue(raised.exception.retryable)
+        self.assertNotIn("TEST_SECRET", str(raised.exception))
+
+    def test_seoul_server_failure_is_retryable_but_page_limit_error_is_permanent(self):
+        for code, should_retry in [("ERROR-600", True), ("ERROR-336", False)]:
+            with self.subTest(code=code), self.assertRaises(FeedError) as raised:
+                fetch_all("TEST", "tbCycleRentData", "rentData", getter=lambda _: {"RESULT": {"CODE": code}})
+            self.assertEqual(raised.exception.retryable, should_retry)
 
     def test_boundary_flows_and_return_crosses_hour(self):
         rows = [trip("T1", "ST-A", "ST-B"), trip("T2", "ST-A", "ST-OUT"),

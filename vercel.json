@@ -1,0 +1,19 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "framework": null,
+  "fluid": true,
+  "functions": {
+    "api/collect_live.py": {
+      "maxDuration": 300,
+      "excludeFiles": "{models/**,outputs/**,tests/**,.streamlit/**,**/*.ipynb}"
+    }
+  },
+  "schedules": {
+    "gorufleet-hourly-collection": {
+      "path": "/api/collect_live",
+      "requestMethod": "GET",
+      "timezone": "Asia/Seoul",
+      "schedule": "15 * * * *"
+    }
+  }
+}

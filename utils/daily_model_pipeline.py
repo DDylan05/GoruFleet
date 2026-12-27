@@ -49,6 +49,7 @@ OUTPUT_DIR = BASE_DIR / "outputs"
 ENCODINGS = ("utf-8-sig", "cp949")
 TRAINING_DAYS = 90
 VALIDATION_DAYS = 14
+LIVE_MODEL_SUBDIR = "live_v2"
 
 # 이전 모델링 과정에서 선정한 Random Forest 파라미터를 유지한다.
 RF_PARAMS: dict[str, Any] = {
@@ -396,14 +397,13 @@ def split_train_validation(
     return X_train, y_train, X_valid, y_valid
 
 
-def fit_evaluate_and_refit(
+def evaluate_model(
     data: pd.DataFrame,
     feature_cols: list[str],
     target_col: str,
     validation_start: pd.Timestamp,
-    model_path: Path,
 ) -> dict[str, float | int | None]:
-    """마지막 기간으로 성능을 검증한 뒤 최근 90일 전체 데이터로 다시 학습해 저장한다."""
+    """검증 시작일 이전 데이터로 학습해 이후 기간의 성능을 계산한다."""
     X_train, y_train, X_valid, y_valid = split_train_validation(
         data, feature_cols, target_col, validation_start
     )
@@ -414,7 +414,7 @@ def fit_evaluate_and_refit(
     valid_predictions = validation_model.predict(X_valid)
 
     r2_value = r2_score(y_valid, valid_predictions) if len(y_valid) > 1 else None
-    metrics: dict[str, float | int | None] = {
+    return {
         "train_rows": int(len(y_train)),
         "validation_rows": int(len(y_valid)),
         "MAE": float(mean_absolute_error(y_valid, valid_predictions)),
@@ -422,7 +422,14 @@ def fit_evaluate_and_refit(
         "R2": float(r2_value) if r2_value is not None else None,
     }
 
-    # 최종 모델: 새로운 파이프라인을 만들고 최근 90일 전체 데이터로 학습한다.
+
+def fit_final_model(
+    data: pd.DataFrame,
+    feature_cols: list[str],
+    target_col: str,
+    model_path: Path,
+) -> int:
+    """전체 데이터로 새 파이프라인을 학습하고 학습 행 수를 반환한다."""
     final_model = make_random_forest_pipeline(feature_cols)
     X_all = prepare_features(data, feature_cols)
     y_all = pd.to_numeric(data[target_col], errors="coerce")
@@ -437,7 +444,19 @@ def fit_evaluate_and_refit(
     model_path.parent.mkdir(parents=True, exist_ok=True)
     joblib.dump(final_model, model_path)
 
-    metrics["final_training_rows"] = int(len(y_all))
+    return int(len(y_all))
+
+
+def fit_evaluate_and_refit(
+    data: pd.DataFrame,
+    feature_cols: list[str],
+    target_col: str,
+    validation_start: pd.Timestamp,
+    model_path: Path,
+) -> dict[str, float | int | None]:
+    """시간 순서 검증 후 전체 데이터로 학습해 저장한다."""
+    metrics = evaluate_model(data, feature_cols, target_col, validation_start)
+    metrics["final_training_rows"] = fit_final_model(data, feature_cols, target_col, model_path)
     return metrics
 
 
@@ -625,9 +644,12 @@ def run_daily_model_update(
     return metadata
 
 
-def load_latest_models() -> tuple[Pipeline, Pipeline, dict[str, Any]]:
-    """정상적으로 저장된 최신 대여·반납 모델을 불러온다."""
-    latest_path = MODEL_DIR / "latest.json"
+def get_latest_model_paths(*, model_generation: str = "1.0") -> tuple[Path, Path, dict[str, Any]]:
+    """Resolve the current registry without loading both estimators."""
+    model_dirs = {"1.0": MODEL_DIR, "2.0": MODEL_DIR / LIVE_MODEL_SUBDIR}
+    if model_generation not in model_dirs:
+        raise ValueError("model_generation은 '1.0' 또는 '2.0'이어야 합니다.")
+    latest_path = model_dirs[model_generation] / "latest.json"
     if not latest_path.exists():
         raise FileNotFoundError("최신 모델 정보가 없습니다. 모델 학습을 먼저 실행하세요.")
 
@@ -642,13 +664,15 @@ def load_latest_models() -> tuple[Pipeline, Pipeline, dict[str, Any]]:
         if not path.exists():
             raise FileNotFoundError(f"최신 모델 구성 파일이 없습니다: {path}")
 
-    rental_model = joblib.load(rental_path)
-    return_model = joblib.load(return_path)
-
     with open(metadata_path, "r", encoding="utf-8") as file:
         metadata = json.load(file)
 
-    return rental_model, return_model, metadata
+    return rental_path, return_path, metadata
+
+
+def load_latest_models(*, model_generation: str = "1.0") -> tuple[Pipeline, Pipeline, dict[str, Any]]:
+    rental_path, return_path, metadata = get_latest_model_paths(model_generation=model_generation)
+    return joblib.load(rental_path), joblib.load(return_path), metadata
 
 
 if __name__ == "__main__":

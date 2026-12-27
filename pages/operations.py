@@ -1,19 +1,18 @@
-import os
-
 import streamlit as st
 import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
-from plotly.subplots import make_subplots
 from pathlib import Path
 from html import escape as html_escape
 
 from utils.daily_model_pipeline import DATA_DIR, STATION_PATH
 from utils.page_header import render_page_title
 from utils.operations_assistant import render_operations_assistant
+from utils.operations_detail_charts import render_recent_usage_comparison, stock_trend_figure, usage_comparison_figure
 from utils.operations_simulator import PREDICTION_DIR, build_history_path
 from utils.rolling_operations import run_rolling_operations
 from utils.kakao_station_map import render_kakao_station_map
+from utils.promotion_map import get_kakao_map_js_key
 from utils.suspect_usage import (
     get_suspect_candidates_signature,
     load_suspect_usage_hourly,
@@ -156,90 +155,7 @@ def create_usage_comparison_figure(
         실제반납=("반납실적", "sum"),
         예측반납=("반납예측건수", "sum"),
     ).reindex(range(24)).rename_axis("기준_시간대").reset_index()
-
-    observed = hourly["기준_시간대"] < int(reference_hour)
-    hours = [f"{int(hour):02d}:00" for hour in hourly["기준_시간대"]]
-    actual_rentals = hourly["실제대여"].where(observed)
-    actual_returns = hourly["실제반납"].where(observed)
-
-    figure = make_subplots(
-        rows=2,
-        cols=1,
-        shared_xaxes=True,
-        vertical_spacing=0.15,
-        subplot_titles=("시간대별 대여량", "시간대별 반납량"),
-    )
-
-    figure.add_trace(go.Bar(
-        x=hours, y=actual_rentals, name="실제 이용량",
-        marker=dict(color="#E45756", opacity=0.72),
-        legendgroup="actual", showlegend=True,
-        hovertemplate="실제 대여: %{y:,.0f}대<extra></extra>",
-    ), row=1, col=1)
-    figure.add_trace(go.Scatter(
-        x=hours, y=hourly["예측대여"], name="모델 예측량",
-        mode="lines+markers", line=dict(color="#D97706", width=2.5, dash="dash"),
-        marker=dict(size=5), legendgroup="prediction", showlegend=True,
-        hovertemplate="모델 예측 대여량: %{y:,.1f}대<extra></extra>",
-    ), row=1, col=1)
-    figure.add_trace(go.Bar(
-        x=hours, y=actual_returns, name="실제 이용량",
-        marker=dict(color="#2563EB", opacity=0.72),
-        legendgroup="actual", showlegend=False,
-        hovertemplate="실제 반납: %{y:,.0f}대<extra></extra>",
-    ), row=2, col=1)
-    figure.add_trace(go.Scatter(
-        x=hours, y=hourly["예측반납"], name="모델 예측량",
-        mode="lines+markers", line=dict(color="#D97706", width=2.5, dash="dash"),
-        marker=dict(size=5), legendgroup="prediction", showlegend=False,
-        hovertemplate="모델 예측 반납량: %{y:,.1f}대<extra></extra>",
-    ), row=2, col=1)
-
-    reference_color = "#0F766E"
-    for row in (1, 2):
-        figure.add_vline(
-            x=f"{int(reference_hour):02d}:00",
-            line_dash="dot",
-            line_color=reference_color,
-            line_width=2,
-            row=row,
-            col=1,
-        )
-
-    figure.add_trace(go.Scatter(
-        x=[None], y=[None], name="기준시각", mode="lines",
-        line=dict(color=reference_color, width=2, dash="dot"),
-        showlegend=True, hoverinfo="skip",
-    ), row=1, col=1)
-
-    tick_hours = [f"{hour:02d}:00" for hour in range(0, 24, 2)]
-    figure.update_layout(
-        height=560,
-        margin=dict(l=8, r=12, t=70, b=8),
-        barmode="group",
-        hovermode="x unified",
-        legend=dict(
-            orientation="h",
-            yanchor="bottom",
-            y=1.06,
-            xanchor="right",
-            x=1,
-        ),
-    )
-    figure.update_yaxes(title_text="대여량(대)", rangemode="tozero", row=1, col=1)
-    figure.update_yaxes(title_text="반납량(대)", rangemode="tozero", row=2, col=1)
-    for row in (1, 2):
-        figure.update_xaxes(
-            title_text="",
-            type="category",
-            tickmode="array",
-            tickvals=tick_hours,
-            ticktext=tick_hours,
-            showticklabels=True,
-            row=row,
-            col=1,
-        )
-    return figure
+    return usage_comparison_figure(hourly, reference_hour)
 
 
 def build_actual_status_counts(
@@ -509,17 +425,6 @@ def load_station_coordinates(
     return stations.dropna(subset=["위도", "경도"]).drop_duplicates("대여소_ID")
 
 
-def get_kakao_map_js_key() -> str:
-    """환경변수 또는 Streamlit secrets에서 카카오 지도 JavaScript 키를 읽는다."""
-    key = os.getenv("KAKAO_MAP_JAVASCRIPT_KEY", "").strip()
-    if key:
-        return key
-    try:
-        return str(st.secrets["KAKAO_MAP_JAVASCRIPT_KEY"]).strip()
-    except Exception:
-        return ""
-
-
 def to_map_number(value):
     """지도 툴팁에 전달할 숫자를 float 또는 None으로 변환한다."""
     numeric_value = pd.to_numeric(pd.Series([value]), errors="coerce").iloc[0]
@@ -550,58 +455,7 @@ def build_operations_marker_data(map_data: pd.DataFrame) -> list[dict]:
     return marker_data
 
 
-def format_time_axis(figure) -> None:
-    """Plotly의 시간축을 HH:MM으로 표시한다."""
-    figure.update_xaxes(tickformat="%H:%M", hoverformat="%H:%M", dtick=7200000)
 
-
-
-def render_recent_usage_comparison(
-    actual_rental,
-    predicted_rental,
-    actual_return,
-    predicted_return,
-) -> None:
-    """최근 대여·반납 실제 이용량과 모델 예측량을 표로 비교한다."""
-    values = [actual_rental, predicted_rental, actual_return, predicted_return]
-    numeric_values = [
-        pd.to_numeric(pd.Series([value]), errors="coerce").iloc[0]
-        for value in values
-    ]
-    if any(pd.isna(value) for value in numeric_values):
-        st.info("최근 이용량 비교 데이터를 확인할 수 없습니다.")
-        return
-
-    rental_actual, rental_predicted, return_actual, return_predicted = map(
-        float, numeric_values
-    )
-
-    rows = []
-    for label, actual, predicted in [
-        ("대여량", rental_actual, rental_predicted),
-        ("반납량", return_actual, return_predicted),
-    ]:
-        change_amount = actual - predicted
-        change_rate = (
-            f"{change_amount / predicted * 100:+.1f}%"
-            if predicted > 0 else "—"
-        )
-        rows.append({
-            "구분": label,
-            "실제 이용량(대)": f"{actual:,.0f}",
-            "모델 예측량(대)": f"{predicted:,.1f}",
-            "변화량(대)": f"{change_amount:+,.1f}",
-            "예측 대비 변화율(%)": change_rate,
-        })
-
-    comparison_table = pd.DataFrame(rows)
-    st.dataframe(
-        comparison_table,
-        hide_index=True,
-        use_container_width=True,
-        height=115,
-    )
-    st.markdown('<div style="height:8px;"></div>', unsafe_allow_html=True)
 
 def sync_operations_recent_window() -> None:
     """운영 현황에서 선택한 비교 구간을 대시보드와 공유한다."""
@@ -1527,45 +1381,8 @@ if tab_detail.open:
                 stock_trend = add_datetime_axis(
                     station_data[stock_columns].sort_values("기준_시간대"), selected_date
                 )
-                fig_stock = go.Figure()
-
                 valid_bounds = stock_trend["하한재고"].notna() & stock_trend["상한재고"].notna()
-                if valid_bounds.any():
-                    fig_stock.add_trace(go.Scatter(
-                        x=stock_trend["시간"], y=stock_trend["하한재고"],
-                        mode="lines", line=dict(width=0), showlegend=False,
-                        hoverinfo="skip", connectgaps=False
-                    ))
-                    fig_stock.add_trace(go.Scatter(
-                        x=stock_trend["시간"], y=stock_trend["상한재고"],
-                        mode="lines", line=dict(width=0), fill="tonexty",
-                        fillcolor="rgba(76, 175, 125, 0.20)",
-                        name="적정 재고 범위", hoverinfo="skip", connectgaps=False
-                    ))
-
-                stock_hover = stock_trend[["하한재고", "상한재고"]].apply(
-                    lambda row: [
-                        f"{row['하한재고']:,.0f}" if pd.notna(row["하한재고"]) else "정보 없음",
-                        f"{row['상한재고']:,.0f}" if pd.notna(row["상한재고"]) else "정보 없음"
-                    ], axis=1
-                ).tolist()
-                fig_stock.add_trace(go.Scatter(
-                    x=stock_trend["시간"], y=stock_trend["종료재고"],
-                    mode="lines+markers", name="예상 종료 재고",
-                    line=dict(color="#2878A5", width=3), marker=dict(size=7),
-                    customdata=stock_hover,
-                    hovertemplate=(
-                        "%{x|%H:%M}<br>예상 종료 재고: %{y:,.1f}대<br>"
-                        "적정 하한: %{customdata[0]}대<br>적정 상한: %{customdata[1]}대"
-                        "<extra></extra>"
-                    )
-                ))
-                fig_stock.update_layout(
-                    height=360, margin=dict(l=10, r=10, t=20, b=10),
-                    xaxis_title="시간", yaxis_title="자전거 수",
-                    legend_title="", hovermode="x unified"
-                )
-                format_time_axis(fig_stock)
+                fig_stock = stock_trend_figure(stock_trend)
                 if not valid_bounds.any():
                     st.info("해당 정류소는 적정 재고 범위 데이터가 없어 예상 종료 재고만 표시합니다.")
                 st.plotly_chart(fig_stock, key="station_stock_trend", use_container_width=True)

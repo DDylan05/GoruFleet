@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import inspect
 import json
 import os
 import re
@@ -92,6 +91,30 @@ PAGE_GUIDE = {
         ],
     },
 }
+
+PAGE_GUIDE.update({
+    "live_dashboard": {
+        "title": "운영 대시보드", "purpose": "강서구 최신 관측과 후보 예측으로 공통 운영 상태를 확인하는 화면",
+        "questions": ["지금 우선 대응할 정류소는 어디인가요?", "분석 기준 시간대와 재고 수집 시각은 어떻게 다른가요?"],
+    },
+    "live_details": {
+        "title": "운영 상세 현황", "purpose": "최신 재고와 정류소별 수요·재고 전망을 확인하는 화면",
+        "questions": PAGE_GUIDE["operations"]["questions"][:3],
+    },
+    "live_history": {
+        "title": "운영 이력 분석", "purpose": "최근 7일 수집 실적과 관측 재고를 날짜별로 비교하는 화면",
+        "questions": ["두 날짜의 실적 차이는 어떻게 해석하나요?", "수집이 미완료된 날의 실적은 어떻게 표시되나요?"],
+    },
+    "live_promotion": {**PAGE_GUIDE["promotion"], "title": "프로모션 시뮬레이션"},
+    "live_report": {
+        **PAGE_GUIDE["ai_report"], "title": "실시간 AI 운영 보고서",
+        "purpose": "공통 기준 시각의 실제 관측, 예측 및 모의 대응안을 근거로 운영 상태를 진단한다.",
+    },
+    "live_relocation": {
+        **PAGE_GUIDE["relocation"], "title": "직접 재배치 계획",
+        "questions": ["프로모션 이후 남은 부족량은 얼마인가요?", "직선거리 기준과 카카오 도로 경로는 어떻게 다른가요?"],
+    },
+})
 
 PROJECT_KNOWLEDGE = """
 [프로젝트 개요]
@@ -453,6 +476,18 @@ def _build_messages(page_key: str, page_context: str) -> list[dict[str, str]]:
 - 대여/반납 원천 이용 기록은 건수로 집계하지만 기록 1건은 자전거 1대의 이동에 대응하므로 운영 화면의 이동량은 대수(대)로 표시한다. 시간대별 이동량과 현재 재고 대수를 혼동하지 않고, 이동량에 '명' 단위를 사용하지 않는다.
 - 모의 이동 연결 건수는 실제 운영 실적이 아니라 시뮬레이션의 연결 행 개수다.
 """ if page_key == "ai_report" else ""
+    if page_key.startswith("live_"):
+        page_specific_rules = """
+[실시간 운영 화면의 추가 규칙]
+- 기준 시간대는 공통 분석이 자동으로 선택한다. 재고 수집 시각과 분석 갱신 시각을 구분한다.
+- 실시간 이용 실적은 강서구에서 확인된 대여와 반납을 각각 집계하며 외부 행정구 유출입을 포함한다.
+- 최신 재고는 API로 관측한 재고다. 재고 미확인 정류소는 대응안에서 제외되며 0대로 취급하지 않는다.
+- 관측 재고, 예상 종료 재고, 하한 기준 부족량과 모의 조치 효과를 구분한다.
+- 수집되지 않은 항목은 0으로 해석하지 않는다. 화면에 명시된 실적은 수집된 범위만 포함한다.
+- 발송, 배차 및 현장 작업 완료는 실제 실행 기록이 확인되는 경우에만 설명한다. 모의 결과와 검토 상태는 실행 기록이 아니다.
+- 갱신 지연 안내가 있으면 이전 정상 분석 또는 확인된 데이터라는 상태를 함께 전달한다.
+- 운영 이력의 조회일은 실시간 운영 기준을 변경하지 않는다.
+"""
     system_prompt = f"""
 너는 공유 PM 운영 솔루션의 공통 AI 운영 도우미다.
 현재 사용자가 보고 있는 화면은 '{page['title']}'이다.
@@ -627,29 +662,7 @@ def _queue_user_question(input_key: str) -> None:
         st.session_state[PENDING_QUESTION_KEY] = question
 
 
-def _decorate_dialog(function):
-    """설치된 Streamlit 버전에 맞춰 다이얼로그를 생성한다."""
-    dialog_factory = getattr(st, "dialog", None)
-    if dialog_factory is None:
-        dialog_factory = getattr(st, "experimental_dialog", None)
-    if dialog_factory is None:
-        return function
-
-    kwargs: dict[str, Any] = {"width": "small"}
-    try:
-        parameters = inspect.signature(dialog_factory).parameters
-        if "position" in parameters:
-            kwargs["position"] = "right"
-        if "on_dismiss" in parameters:
-            kwargs["on_dismiss"] = "ignore"
-    except (TypeError, ValueError):
-        pass
-
-    return dialog_factory("AI 운영 도우미", **kwargs)(function)
-
-
-@_decorate_dialog
-def _render_assistant_dialog(page_key: str, page_context: str) -> None:
+def _render_assistant_panel(page_key: str, page_context: str) -> None:
     page = PAGE_GUIDE.get(page_key, PAGE_GUIDE["dashboard"])
     history = st.session_state.setdefault(HISTORY_KEY, [])
 
@@ -668,7 +681,7 @@ def _render_assistant_dialog(page_key: str, page_context: str) -> None:
             position: relative !important;
             flex: 0 0 auto !important;
             z-index: 5 !important;
-            background: var(--background-color) !important;
+            background: inherit !important;
             padding: 0.7rem 0 0.15rem 0 !important;
             margin-top: 0.45rem !important;
             border-top: 1px solid rgba(128, 128, 128, 0.28) !important;
@@ -687,21 +700,6 @@ def _render_assistant_dialog(page_key: str, page_context: str) -> None:
             white-space: pre-wrap !important;
             overflow-wrap: anywhere !important;
             resize: none !important;
-        }
-
-        /* 기록 지우기 버튼: 대화창 제목줄 오른쪽, 닫기(X) 버튼의 왼쪽에 둔다. */
-        .st-key-operations-assistant-clear {
-            position: absolute !important;
-            top: 1.5rem !important; 
-            right: 4.25rem !important; 
-            width: auto !important;
-            z-index: 20 !important;
-        }
-        .st-key-operations-assistant-clear button {
-            min-height: 2rem !important;
-            padding: 0 0.7rem !important; 
-            font-size: 0.85rem !important;
-            white-space: nowrap !important;
         }
 
         /* 삭제 확인: 대화창 가운데에 별도 팝업처럼 띄운다. */
@@ -741,13 +739,11 @@ def _render_assistant_dialog(page_key: str, page_context: str) -> None:
         unsafe_allow_html=True,
     )
 
-    # 기록 지우기 버튼은 CSS로 제목줄(닫기 버튼 왼쪽)에 배치한다.
-    with st.container(key="operations-assistant-clear"):
-        st.button(
-            "기록 지우기",
-            key="operations_assistant_clear_history",
-            on_click=_request_clear_history,
-        )
+    with st.container(horizontal=True, vertical_alignment="center"):
+        st.markdown("**AI 운영 도우미**")
+        st.button("기록 지우기", key="operations_assistant_clear_history", on_click=_request_clear_history)
+        st.button("최소화", key="assistant_minimize", on_click=_hide_assistant)
+        st.button("닫기", key="assistant_close", on_click=_hide_assistant, args=(True,))
 
     # 삭제 확인 팝업: Streamlit은 대화창 안에 대화창을 또 열 수 없어 가운데 오버레이로 표시한다.
     if st.session_state.get(CONFIRM_CLEAR_KEY):
@@ -773,7 +769,7 @@ def _render_assistant_dialog(page_key: str, page_context: str) -> None:
 
     # 고정 높이 컨테이너 안에서 대화만 스크롤한다.
     # 추천 질문과 입력 폼은 이 컨테이너 밖에 있어 대화 길이에 따라 밀려나지 않는다.
-    with st.container(height=550, border=False, key="operations-assistant-history"):
+    with st.container(height=300, border=False, key="operations-assistant-history"):
         for item in history[-MAX_HISTORY_MESSAGES:]:
             with st.chat_message(item["role"]):
                 st.markdown(_normalize_answer_markdown(item["content"]))
@@ -826,6 +822,13 @@ def _render_assistant_dialog(page_key: str, page_context: str) -> None:
         st.caption("AI 답변을 생성하려면 openai 패키지와 NVIDIA_API_KEY 설정을 확인해 주세요.")
 
 
+def _hide_assistant(close=False):
+    st.session_state["assistant_open"] = False
+    st.session_state[CONFIRM_CLEAR_KEY] = False
+    if close:
+        st.session_state.pop(PENDING_QUESTION_KEY, None)
+
+
 def render_operations_assistant(page_key: str, context: Any = None) -> None:
     """각 페이지에서 호출하면 우측 하단 AI 버튼과 공통 대화창을 표시한다.
 
@@ -842,6 +845,24 @@ def render_operations_assistant(page_key: str, context: Any = None) -> None:
     st.markdown(
         """
         <style>
+        .st-key-assistant-panel {
+            position: fixed !important;
+            right: 20px;
+            bottom: 18px;
+            width: min(440px, calc(100vw - 40px)) !important;
+            max-height: calc(100dvh - 85px);
+            overflow-y: auto;
+            z-index: 100000;
+            background: var(--st-background-color, #20252d);
+            color: var(--st-text-color, #f4f6f8);
+            box-shadow: 0 6px 26px rgba(0,0,0,.2);
+            border-radius: 16px;
+            padding: 14px;
+        }
+        .st-key-assistant-panel [data-testid="stMarkdownContainer"] p,
+        .st-key-assistant-panel [data-testid="stMarkdownContainer"] strong {
+            color: inherit;
+        }
         .st-key-operations-assistant-fab {
             position: fixed !important;
             right: 26px !important;
@@ -862,12 +883,14 @@ def render_operations_assistant(page_key: str, context: Any = None) -> None:
         unsafe_allow_html=True,
     )
 
-    with st.container(key="operations-assistant-fab"):
-        open_assistant = st.button(
-            "💻 AI 운영 도우미",
-            key=f"open_operations_assistant_{page_key}",
-            type="primary",
-        )
+    if st.session_state.get("assistant_open", False):
+        with st.container(key="assistant-panel"):
+            _render_assistant_panel(page_key, page_context)
+    else:
+        with st.container(key="operations-assistant-fab"):
+            st.button("💻 AI 운영 도우미", key=f"open_operations_assistant_{page_key}", type="primary",
+                      on_click=_open_assistant)
 
-    if open_assistant:
-        _render_assistant_dialog(page_key, page_context)
+
+def _open_assistant():
+    st.session_state["assistant_open"] = True
