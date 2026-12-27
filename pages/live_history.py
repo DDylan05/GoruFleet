@@ -4,6 +4,7 @@ from datetime import datetime, timedelta
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
+from utils.public_snapshot import public_mode
 
 from utils.live_dashboard_data import read_dashboard_window
 from utils.live_data_probe import KST
@@ -48,9 +49,15 @@ def render_history():
     with title.container(key="history_heading"):
         render_page_title("운영 이력 분석")
     now = datetime.now(KST)
+    if public_mode():
+        from utils.public_snapshot import manifest, table
+        now = pd.Timestamp(manifest()["prepared_at"])
     dates = [now.date() - timedelta(days=offset) for offset in range(7)]
     try:
-        data = history_window(load_neon_database_url(), dates[-1], dates[0])
+        if public_mode():
+            data = {"events":table("history_events"),"slots":table("history_slots"),"stock":table("stock_history")}
+        else:
+            data = history_window(load_neon_database_url(), dates[-1], dates[0])
     except LiveOperationsError:
         st.warning("운영 이력을 읽으려면 Neon 연결 설정을 확인해 주세요.")
         render_operations_assistant("live_history", context={"데이터 범위": "운영 이력 · 미조회"})
@@ -61,6 +68,12 @@ def render_history():
         return
 
     dates_with_events = set(data["events"]["day"]) | set(data["slots"]["day"])
+    if public_mode():
+        available_days = dates_with_events | set(data["stock"]["observed_at"].dt.date)
+        dates = [day for day in dates if day in available_days]
+        if len(dates) < 2:
+            st.info("날짜 비교에 필요한 이틀 이상의 저장 이력이 없습니다.")
+            return
     default = next((date for date in dates if date in dates_with_events), dates[0])
     selected = primary.selectbox("조회일", dates, index=dates.index(default), key="history_primary_day")
     compare_options = [date for date in dates if date != selected]
@@ -68,16 +81,26 @@ def render_history():
     compare = comparison.selectbox("비교일", compare_options, index=compare_default, key="history_compare_day")
     stock_ids = data["stock"].loc[data["stock"]["observed_at"].dt.date.isin(dates), "station_id"]
     ids = sorted(set(data["events"]["station_id"]) | set(stock_ids))
-    labels = load_operating_stations().set_index("대여소_ID")["대여소명"].to_dict()
+    stations = table("stations") if public_mode() else load_operating_stations()
+    labels = stations.set_index("대여소_ID")["대여소명"].to_dict()
     station = station_filter.selectbox("정류소", [None, *ids],
                                        format_func=lambda value: station_label(value, labels) if value else "강서구 전체",
                                        key="history_station")
     available = data["events"].loc[data["events"]["day"].eq(selected), "hour"]
     default_hour = int(available.max()) if not available.empty else now.hour
     hours = list(range(24))
-    first = first_time.selectbox("조회 시간대", hours, index=default_hour, format_func=lambda h: f"{h:02d}:00",
+    def stored_hours(day):
+        if not public_mode():
+            return hours
+        stock = data["stock"]["observed_at"]
+        observed = stock.loc[stock.dt.date.eq(day)].dt.hour
+        events = data["events"].loc[data["events"]["day"].eq(day),"hour"]
+        slots = data["slots"].loc[data["slots"]["day"].eq(day),"hour"]
+        return sorted(set(observed) | set(events) | set(slots))
+    first_hours, second_hours = stored_hours(selected), stored_hours(compare)
+    first = first_time.selectbox("조회 시간대", first_hours, index=first_hours.index(default_hour) if default_hour in first_hours else len(first_hours)-1, format_func=lambda h: f"{h:02d}:00",
                                  key="history_primary_hour")
-    second = second_time.selectbox("비교 시간대", hours, index=default_hour, format_func=lambda h: f"{h:02d}:00",
+    second = second_time.selectbox("비교 시간대", second_hours, index=second_hours.index(default_hour) if default_hour in second_hours else len(second_hours)-1, format_func=lambda h: f"{h:02d}:00",
                                    key="history_compare_hour")
     selected_hours = {day: second if day == compare else first for day in dates}
     summary, events = build_history_table(data, dates, station, selected_hours)

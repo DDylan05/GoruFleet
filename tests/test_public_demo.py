@@ -1,35 +1,91 @@
+"""Exercise the deployed entrypoint with external services and model loading blocked."""
+from contextlib import ExitStack
+from datetime import date
 from pathlib import Path
-import json
 import socket
 import unittest
 from unittest.mock import patch
 
 from streamlit.testing.v1 import AppTest
 
+ROOT = Path(__file__).resolve().parents[1]
+
 
 class PublicSnapshotTest(unittest.TestCase):
-    def test_offline_navigation_and_snapshot(self):
-        app_file = Path(__file__).resolve().parents[1]/"public_demo"/"app.py"
-        path = app_file.with_name("snapshot.json")
-        before = path.read_bytes()
-        snapshot = json.loads(before)
-        self.assertEqual(len(snapshot["hours"]),24)
-        self.assertLess(len(before),1024*1024)
-        ids = [row["대여소_ID"] for row in snapshot["stations"]]
-        self.assertEqual(len(ids),len(set(ids)))
+    def test_shared_pages_without_services(self):
         connect = socket.socket.connect
+        calls = []
+
+        def block(*args, **kwargs):
+            calls.append("external service or model load")
+            raise AssertionError(calls[-1])
+
         def local_only(sock, address):
-            if isinstance(address,tuple) and address[0] not in ("localhost","127.0.0.1","::1"):
-                raise AssertionError("outbound connection")
-            return connect(sock,address)
-        with patch.object(socket.socket,"connect",local_only):
-            app = AppTest.from_file(str(app_file)).run()
-            self.assertFalse(app.exception)
-            self.assertIn(snapshot["day"],app.caption[0].value)
-            app.selectbox[0].select(ids[-1]).run()
-            self.assertFalse(app.exception)
-            if snapshot["scenarios"]:
-                app.radio[0].set_value(snapshot["scenarios"][-1]["단계"]).run()
-                self.assertFalse(app.exception)
-            self.assertFalse(app.button)
-        self.assertEqual(before,path.read_bytes())
+            if isinstance(address, tuple) and address[0] not in (
+                "localhost",
+                "127.0.0.1",
+                "::1",
+            ):
+                block()
+            return connect(sock, address)
+
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(socket.socket, "connect", local_only))
+            for target in (
+                "psycopg.connect",
+                "joblib.load",
+                "requests.sessions.Session.request",
+                "utils.live_analysis.load_live_analysis",
+                "utils.operations_assistant._stream_nvidia",
+                "utils.relocation_route_ui.build_vehicle_routes",
+                "utils.live_views._stored_chart_weather",
+                "utils.live_dashboard_data.read_dashboard_window",
+                "utils.live_views.load_current_aws_weather",
+            ):
+                stack.enter_context(patch(target, side_effect=block))
+            app = AppTest.from_file(
+                str(ROOT / "public_demo/app.py"), default_timeout=20
+            ).run()
+
+            def check():
+                self.assertFalse(app.exception, [e.message for e in app.exception])
+                self.assertFalse(app.error, [e.value for e in app.error])
+
+            def page(name):
+                app.switch_page(f"pages/{name}.py").run()
+                check()
+
+            check()
+            self.assertEqual(
+                len([node for node in app.sidebar if node.type == "page_link"]), 7
+            )
+            self.assertTrue(any("공개 데모" in node.value for node in app.sidebar.caption))
+            self.assertGreater(len(app.get("plotly_chart")), 2)
+            page("live_details")
+            selector = app.selectbox(key="live_detail_station")
+            selector.select_index(1).run()
+            check()
+            page("live_history")
+            app.selectbox(key="history_primary_day").set_value(date(2026, 12, 22)).run()
+            app.selectbox(key="history_compare_day").set_value(date(2026, 12, 27)).run()
+            app.selectbox(key="history_primary_hour").select_index(0).run()
+            check()
+            self.assertTrue(app.dataframe)
+            page("live_promotion")
+            app.radio(key="live_promotion_stage_widget").set_value(2).run()
+            app.button(key="confirm_promotion").click().run()
+            app.button(key="apply_promotion").click().run()
+            check()
+            self.assertEqual(app.session_state["live_policy_stage"], 2)
+            page("live_relocation")
+            app.radio(key="live_vehicle_selector").set_value(2).run()
+            app.button(key="live_apply_assignments").click().run()
+            check()
+            self.assertTrue(app.button(key="live_route_request").disabled)
+            self.assertTrue(app.get("download_button"))
+            page("ai_report")
+            self.assertTrue(app.get("image"))
+            page("settings")
+            self.assertTrue(any("수요 예측 모델 성능" == e.label for e in app.expander))
+            self.assertTrue(all(b.disabled for b in app.button))
+            self.assertEqual(calls, [])

@@ -3,6 +3,7 @@ import json
 
 import pandas as pd
 import streamlit as st
+from utils.public_snapshot import public_mode
 
 from utils.live_data_probe import KST
 from utils.demand_predictor import BASE_DIR
@@ -25,7 +26,7 @@ analysis = view.analysis
 render_operations_assistant("settings", context=live_ai_context(analysis, view.message))
 
 with st.expander("데이터 갱신 상세"):
-    worker = read_refresh_status()
+    worker = {} if public_mode() else read_refresh_status()
     labels = {"published": "새 예측 발행 완료", "up_to_date": "최신 발행 유지", "predicting": "예측 실행 중",
               "waiting_for_collection": "수집 결과 대기", "waiting_for_current_stock": "최신 재고 대기",
               "waiting_for_matching_forecast": "재고와 연결되는 예측 대기", "failed": "예측 갱신 실패",
@@ -34,7 +35,7 @@ with st.expander("데이터 갱신 상세"):
         st.caption(f"로컬 예측 작업 · {labels.get(worker.get('status'), '상태 미확인')} · {worker.get('checked_at', '')}")
         if worker.get("status") == "failed":
             st.warning(f"직전 갱신 오류 · {worker.get('error_type', '원인 미확인')}")
-    else:
+    elif not public_mode():
         st.caption("로컬 예측 작업의 최근 실행 기록이 없습니다.")
     if view.message:
         st.warning(view.message)
@@ -64,8 +65,12 @@ with st.expander("데이터 갱신 상세"):
 with st.expander("수요 예측 모델 성능"):
     directory = BASE_DIR / "models" / "weather_lags_candidate" / "rf-weather-lags-20261217"
     try:
-        settings = json.loads((directory / "training_settings.json").read_text(encoding="utf-8"))
-        metrics = pd.read_csv(directory / "evaluation_metrics.csv", encoding="utf-8-sig")
+        if public_mode():
+            from utils.public_snapshot import manifest, table
+            settings, metrics = manifest()["model"], table("metrics")
+        else:
+            settings = json.loads((directory / "training_settings.json").read_text(encoding="utf-8"))
+            metrics = pd.read_csv(directory / "evaluation_metrics.csv", encoding="utf-8-sig")
         evaluation = settings["prior_evaluation"]
         st.caption(f"{settings['version']} · {settings['station_count']}개 정류소 · 최종 학습 "
                    f"{settings['final_training_start']}–{settings['final_training_end']} · "
@@ -111,6 +116,6 @@ with st.expander("데이터 새로고침"):
         "화면에 이전 데이터가 남아 있는 것 같을 때만 사용하세요. 저장된 CSV 파일을 다시 읽도록 캐시를 초기화합니다."
     )
 
-    if st.button("캐시 초기화", key="settings_clear_cache"):
+    if st.button("캐시 초기화", key="settings_clear_cache", disabled=public_mode()):
         st.cache_data.clear()
         st.success("캐시를 초기화했습니다. 다음 화면 실행 시 파일을 다시 읽습니다.")

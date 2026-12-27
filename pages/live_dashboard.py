@@ -3,8 +3,10 @@ from datetime import datetime, timedelta
 
 import pandas as pd
 import streamlit as st
+from utils.public_snapshot import public_mode
 
-from utils.daily_forecast import baseline_for, eligible_forecasts, recent_pairs, paired_totals
+from utils.live_views import baseline_for, eligible_forecasts
+from utils.daily_forecast import recent_pairs, paired_totals
 from utils.live_analysis import REFRESH_SECONDS, load_operating_stations
 from utils.live_data_probe import KST
 from utils.kakao_station_map import render_priority_station_list
@@ -23,6 +25,8 @@ CHART_TITLE = "시간대별 이용 실적 및 예측"
 
 def observed_weather_for_chart(analysis):
     weather = pd.DataFrame() if analysis is None else analysis.observed_weather
+    if public_mode():
+        return weather
     if analysis is not None and getattr(analysis, "publication", None) is not None:
         return weather
     fields = ["기온", "강수량", "풍속", "습도"]

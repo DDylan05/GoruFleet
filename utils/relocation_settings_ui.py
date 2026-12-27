@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import streamlit as st
+from utils.public_snapshot import public_mode
 
 from utils.relocation_settings import (
     load_relocation_settings,
@@ -63,11 +64,12 @@ def render_relocation_settings() -> None:
         st.caption("차량 대수: 2대 (고정)")
         submitted = st.form_submit_button(
             "재배치 설정 저장",
+            disabled=public_mode(),
             type="primary",
             use_container_width=True,
         )
 
-    if not submitted:
+    if public_mode() or not submitted:
         return
 
     new_settings = {

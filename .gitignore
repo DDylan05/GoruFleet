@@ -57,3 +57,5 @@ outputs/prediction_results/demand_forecast_20261030.csv
 *.pem
 *.key
 /public_demo/*.tmp
+
+/public_demo/snapshot.json

@@ -1,2 +1,12 @@
-streamlit>=1.52,<2
+# Dependencies of the shared operating pages. No model artifacts or inference service.
+streamlit>=1.68,<2
 pandas>=2.2,<4
+pyarrow
+plotly
+numpy
+scipy
+scikit-learn
+joblib
+openpyxl
+requests
+psycopg[binary]

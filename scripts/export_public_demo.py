@@ -1,47 +1,148 @@
-"""Export selected aggregates from the local active publication for the read-only site."""
+"""Package only local publication inputs, display tables and simulated plans."""
 from pathlib import Path
+from zipfile import ZipFile, ZIP_DEFLATED
 import json
 
 import pandas as pd
 
+from utils.daily_forecast import baseline_for, eligible_forecasts
 from utils.live_analysis import load_live_analysis
-from utils.live_refresh import read_publication
+from utils.live_display_history import read_day_records
+from utils.live_refresh import read_publication, read_published_inputs
 
-DEST = Path(__file__).resolve().parents[1] / "public_demo" / "snapshot.json"
+ROOT = Path(__file__).resolve().parents[1]
+DEST = ROOT / "public_demo" / "analysis.zip"
+FRAMES = (
+    "prediction",
+    "forecast_weather",
+    "observed_weather",
+    "events",
+    "source_slots",
+    "latest_stock",
+    "projection",
+    "stations",
+    "stock_history",
+    "inventory_history",
+    "opening_stock",
+)
+TIMES = (
+    "day",
+    "reference_at",
+    "prepared_at",
+    "observed_at",
+    "usage_at",
+    "forecast_file_at",
+    "demand_cutoff",
+)
 
 
-def records(frame):
-    return json.loads(frame.to_json(orient="records", force_ascii=False, double_precision=4))
+def historical_usage(pub, window):
+    # Older runs lack a publication manifest. Include observed usage only when a local
+    # successful publication log and an identical stock observation establish continuity.
+    frames = {"events": [], "slots": []}
+    log = ROOT / "outputs/runtime_logs/live_refresh.log"
+    records = []
+    if log.exists():
+        for line in log.read_text(encoding="utf-8-sig", errors="replace").splitlines():
+            try:
+                item = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(item, dict):
+                records.append(item)
+    latest_stock = window["stock"].set_index(["observed_at", "station_id"]).bike_count
+    for record in records:
+        if record.get("status") != "published":
+            continue
+        for folder in sorted(pub.folder.parent.glob(f"run-{int(record['run_id'])}-*")):
+            stock = pd.read_csv(folder / "stock.csv.gz")
+            stock.observed_at = pd.to_datetime(stock.observed_at, utc=True)
+            old = stock.set_index(["observed_at", "station_id"]).bike_count
+            if not len(old) or not latest_stock.reindex(old.index).eq(old).all():
+                continue
+            for name in frames:
+                part = pd.read_csv(folder / f"{name}.csv.gz")
+                part.day = pd.to_datetime(part.day).dt.date
+                part.updated_at = pd.to_datetime(
+                    part.updated_at, utc=True, format="mixed"
+                )
+                frames[name].append(part)
+    for name, parts in frames.items():
+        keys = ["day", "hour", "station_id"] if name == "events" else ["day", "hour"]
+        # A later saved version replaces its entire day, including rows that disappeared.
+        by_day = {}
+        for part in [*parts, window[name]]:
+            for day, group in part.groupby("day"):
+                if 0 <= (pub.stock_at.date() - day).days < 7:
+                    by_day[day] = group
+        frame = (
+            pd.concat(by_day.values(), ignore_index=True)
+            if by_day
+            else window[name].iloc[:0]
+        )
+        assert not frame.duplicated(keys).any()
+        yield "history_" + name, frame
 
 
 def main():
     pub = read_publication()
     if pub is None or pub.published_at is None:
-        raise ValueError("발행 시각이 있는 로컬 분석이 필요합니다.")
-    analysis = load_live_analysis(pub.cutoff, publication=pub)
-    if analysis.issue:
-        raise ValueError(analysis.issue)
-    reference = pd.read_csv(pub.folder / "reference_rows.csv.gz")
-    names = analysis.stations[["대여소_ID","대여소명"]]
-    ids = analysis.prediction[["대여소_ID"]].drop_duplicates()
-    stocks = analysis.latest_stock.rename(columns={"station_id":"대여소_ID","bike_count":"관측재고"})
-    stations = (ids.merge(names, how="left",validate="one_to_one")
-                .merge(stocks[["대여소_ID","관측재고"]],how="left",validate="one_to_one")
-                .merge(reference[["대여소_ID","하한재고","상한재고","예상종료재고","운영상태"]],how="left",validate="one_to_one"))
-    forecast = analysis.prediction.groupby("기준_시간대")[["대여예측건수","반납예측건수"]].sum(min_count=1)
-    observed = analysis.events.loc[analysis.events.station_id.isin(ids["대여소_ID"])]
-    usage = observed.groupby("hour")[["rent","return"]].sum(min_count=1).rename(columns={"rent":"실제 대여","return":"실제 반납"})
-    hourly = pd.DataFrame(index=pd.Index(range(24),name="시간대")).join(usage).join(forecast)
-    scenarios = []
-    for stage, response in sorted(analysis.responses.items()):
-        plan = response["relocation"]
-        scenarios.append({"단계":stage,"모의 프로모션 이동량":int(response["promotion"]["가상이동량"].sum()),
-                          "재배치 예정량":int(plan["이동수량"].sum()),"매칭 후 잔여 부족량":int(response["after_relocation"]),
-                          "작업 계획":records(plan[["차량번호","차량작업순번","공급정류소_ID","수요정류소_ID","이동수량"]])})
-    payload = {"day":str(analysis.day.date()),"stock_at":pub.stock_at.isoformat(),"published_at":pub.published_at.isoformat(),
-               "stations":records(stations),"hours":records(hourly.reset_index()),"scenarios":scenarios}
+        raise ValueError("완료된 로컬 발행본이 필요합니다.")
+    a = load_live_analysis(pub.cutoff, publication=pub)
+    if a.issue:
+        raise ValueError(a.issue)
+    info = {
+        key: getattr(a, key).isoformat() if pd.notna(getattr(a, key)) else None
+        for key in TIMES
+    }
+    info["day"] = a.day.date().isoformat()
+    tables = {key: getattr(a, key) for key in FRAMES}
+    tables["stations"] = a.stations[["대여소_ID", "대여소명", "위도", "경도"]]
+    tables["forecast_weather"] = a.forecast_weather.drop_duplicates("target_at")
+    earlier, weather, states = read_day_records(
+        a.day, pub.cutoff, pub, a.reference_at.hour
+    )
+    tables.update(
+        earlier=earlier,
+        weather=weather.reindex(columns=["target_at", "기온", "강수량", "풍속", "습도", "강수확률"]),
+        states=states,
+    )
+    tables["baseline"] = baseline_for(a)
+    tables["eligible"] = eligible_forecasts(a, tables["baseline"])
+    window, _ = read_published_inputs(pub)
+    tables.update(historical_usage(pub, window))
+    info["responses"] = {}
+    for stage, response in a.responses.items():
+        info["responses"][stage] = {}
+        for key, value in response.items():
+            if isinstance(value, pd.DataFrame):
+                tables[f"stage_{stage}_{key}"] = value
+            else:
+                info["responses"][stage][key] = value
+    model = ROOT / "models/weather_lags_candidate/rf-weather-lags-20261217"
+    settings = json.loads((model / "training_settings.json").read_text(encoding="utf8"))
+    info["model"] = {
+        key: settings[key]
+        for key in (
+            "version",
+            "station_count",
+            "final_training_start",
+            "final_training_end",
+        )
+    }
+    info["model"]["prior_evaluation"] = {
+        k: settings["prior_evaluation"][k]
+        for k in ("validation_start", "validation_end")
+    }
+    tables["metrics"] = pd.read_csv(model / "evaluation_metrics.csv")
     tmp = DEST.with_suffix(".tmp")
-    tmp.write_text(json.dumps(payload,ensure_ascii=False,allow_nan=False,separators=(",",":")),encoding="utf8")
+    with ZipFile(tmp, "w", ZIP_DEFLATED) as archive:
+        archive.writestr(
+            "manifest.json", json.dumps(info, ensure_ascii=False, allow_nan=False)
+        )
+        for name, frame in tables.items():
+            if frame is not None:
+                archive.writestr(name + ".parquet", frame.to_parquet(index=False))
     tmp.replace(DEST)
 
 

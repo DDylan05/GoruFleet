@@ -1,6 +1,7 @@
 """Vehicle assignment and Kakao routes for the shared live relocation plan."""
 import pandas as pd
 import streamlit as st
+from utils.public_snapshot import public_mode
 import streamlit.components.v1 as components
 
 from utils.live_analysis import REFRESH_SECONDS
@@ -128,12 +129,13 @@ def render_relocation():
     route_columns = ["차량번호", "공급정류소_ID", "수요정류소_ID", "이동수량"]
     key = (*basis, tuple(plan[route_columns].itertuples(index=False, name=None)))
     with left:
-        if st.button("카카오 도로 경로 조회", key="live_route_request") or refresh:
+        request = st.button("카카오 도로 경로 조회", key="live_route_request", disabled=public_mode())
+        if not public_mode() and (request or refresh):
             st.session_state["live_vehicle_routes"] = (key, *build_vehicle_routes(visits))
         stored = st.session_state.get("live_vehicle_routes")
         routes, errors = stored[1:] if stored is not None and stored[0] == key else ({}, {})
         common_bounds = route_bounds(visits, routes)
-        js_key = get_kakao_map_js_key()
+        js_key = None if public_mode() else get_kakao_map_js_key()
         st.markdown(f"### 차량 {vehicle} 도로 경로")
         if stops.empty:
             st.info("배정된 작업이 없습니다.")
@@ -146,7 +148,12 @@ def render_relocation():
                 route = {"route_points": stops[["위도", "경도"]], "distance_m": None, "marker_only": True}
             if route["distance_m"] is not None:
                 st.caption(f"도로 경로 {route['distance_m'] / 1000:,.1f}km · {route['duration_sec'] / 60:,.0f}분")
-            if js_key:
+            if public_mode():
+                from utils.offline_map import coordinate_map
+                points = stops.rename(columns={"정류소_ID":"id","정류소명":"name"})
+                st.caption("차량 방문 순서 · 정류소 간 직선 연결")
+                coordinate_map(points, f"visits_{vehicle}", paths=[points], status="방문유형")
+            elif js_key:
                 html = create_kakao_map_html(route, stops, js_key, common_bounds=common_bounds)
                 components.html(html, height=460, scrolling=False)
     st.divider()

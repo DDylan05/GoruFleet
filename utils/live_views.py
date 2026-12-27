@@ -11,6 +11,7 @@ from plotly.subplots import make_subplots
 from psycopg import Error as DatabaseError
 from psycopg.conninfo import make_conninfo
 import streamlit as st
+from utils.public_snapshot import public_mode
 
 from utils.kakao_station_map import render_kakao_station_map
 from utils.kma_weather import WeatherError, fetch_aws_hour, load_kma_api_key
@@ -31,7 +32,22 @@ def _cached_live_store(schema_version: int) -> LiveAnalysisStore:
     return LiveAnalysisStore()
 
 
-def get_live_store() -> LiveAnalysisStore:
+def baseline_for(analysis):
+    from utils import daily_forecast
+    from utils.public_snapshot import table
+    return table("baseline") if public_mode() else daily_forecast.baseline_for(analysis)
+
+
+def eligible_forecasts(analysis, baseline):
+    from utils import daily_forecast
+    from utils.public_snapshot import table
+    return table("eligible") if public_mode() else daily_forecast.eligible_forecasts(analysis, baseline)
+
+
+def get_live_store():
+    if public_mode():
+        from utils.public_snapshot import SnapshotStore
+        return SnapshotStore()
     return _cached_live_store(LIVE_ANALYSIS_SCHEMA_VERSION)
 
 
@@ -216,7 +232,7 @@ def render_live_header(title: str, assistant_page: str, *, compact: bool = False
                 render_page_title(title)
                 if subtitle:
                     st.caption(subtitle)
-        refresh = refresh_area.button("최신 분석 갱신", key="refresh_live_analysis",
+        refresh = refresh_area.button("최신 분석 갱신", key="refresh_live_analysis", disabled=public_mode(),
                                       help="Neon에 저장된 재고·실적과 예측 파일을 다시 읽습니다. 재고 API 수집은 별도 작업입니다.")
         view = get_live_store().get(now, force=refresh)
         analysis = view.analysis
@@ -236,7 +252,7 @@ def render_live_header(title: str, assistant_page: str, *, compact: bool = False
         if view.message:
             status = "마지막 정상 분석을 표시합니다." if analysis.issue is None else "확인된 데이터만 표시합니다."
             st.warning(f"갱신 지연 · {view.message} {status}")
-        elif pd.notna(analysis.observed_at) and now - analysis.observed_at > STOCK_DELAY:
+        elif not public_mode() and pd.notna(analysis.observed_at) and now - analysis.observed_at > STOCK_DELAY:
             st.warning(f"재고 갱신 지연 · 최근 재고 관측 이후 {int(STOCK_DELAY.total_seconds() / 60)}분을 넘었습니다.")
         for note in analysis.notes:
             if "실패" in note or "못했습니다" in note:
@@ -265,6 +281,9 @@ def operating_day_forecasts(analysis):
     hour = analysis.reference_at.hour if analysis.reference_at is not None else (
         24 if analysis.day.date() < local_cutoff.date() else local_cutoff.hour
     )
+    if public_mode():
+        from utils.public_snapshot import table
+        return table("earlier"), analysis.prediction.loc[analysis.prediction["기준_시간대"].ge(hour)], table("weather"), table("states")
     earlier, weather, states = _cached_day_records(analysis.day, cutoff, publication, hour)
     return earlier, analysis.prediction.loc[analysis.prediction["기준_시간대"].ge(hour)], weather, states
 
@@ -289,6 +308,8 @@ def _stored_chart_weather(targets, cutoff, database_target):
 
 
 def operating_day_weather(analysis, archived):
+    if public_mode():
+        return archived
     candidates = archived
     publication = getattr(analysis, "publication", None)
     cutoff = publication.cutoff if publication else analysis.prepared_at
@@ -371,6 +392,10 @@ def render_imbalance_map(rows, *, key, selected_station_id=None, hovered_station
     if map_data.empty:
         st.info("지도에 표시할 전망과 정류소 좌표가 없습니다.")
         return None
+    if public_mode():
+        from utils.offline_map import coordinate_map
+        points = map_data.rename(columns={"대여소_ID":"id","대여소명":"name"})
+        return coordinate_map(points, key, status="운영상태", selected=selected_station_id or hovered_station_id)
     js_key = get_kakao_map_js_key()
     if not js_key:
         st.info("카카오 지도를 표시하려면 .streamlit/secrets.toml의 KAKAO_MAP_JAVASCRIPT_KEY를 확인해 주세요.")

@@ -8,6 +8,7 @@ import re
 from typing import Any, Iterable
 
 import streamlit as st
+from utils.public_snapshot import public_mode
 
 from utils.ai_text_sanitizer import sanitize_ai_text
 
@@ -836,6 +837,8 @@ def render_operations_assistant(page_key: str, context: Any = None) -> None:
         page_key: dashboard, operations, promotion, relocation, settings, ai_report 중 하나.
         context: 현재 페이지의 선택값이나 주요 지표를 전달할 때 사용한다.
     """
+    if public_mode():
+        return
     if page_key not in PAGE_GUIDE:
         raise ValueError(f"지원하지 않는 page_key입니다: {page_key}")
 

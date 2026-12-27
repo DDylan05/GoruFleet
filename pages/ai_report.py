@@ -10,6 +10,7 @@ from typing import Any
 
 import pandas as pd
 import streamlit as st
+from utils.public_snapshot import public_mode
 
 try:
     from docx import Document as DocxDocument
@@ -960,8 +961,8 @@ def get_config(name: str, default: str | None = None) -> str | None:
     return value or os.getenv(name) or default
 
 
-NVIDIA_API_KEY = get_config("NVIDIA_API_KEY")
-MODEL_NAME = get_config("NVIDIA_MODEL", DEFAULT_MODEL)
+NVIDIA_API_KEY = None if public_mode() else get_config("NVIDIA_API_KEY")
+MODEL_NAME = DEFAULT_MODEL if public_mode() else get_config("NVIDIA_MODEL", DEFAULT_MODEL)
 
 
 PROJECT_KNOWLEDGE = """
@@ -1724,6 +1725,11 @@ def build_relocation_summary(relocation_result: dict) -> tuple[pd.DataFrame, dic
 # ==========================================
 
 render_page_title("AI 운영 진단 보고서")
+if public_mode():
+    st.subheader("저장된 AI 운영 진단 보고서 예시")
+    st.caption("GoruFleet 1.0에서 실제 생성한 보고서의 보관 화면입니다. 기준 시간대는 09시이며 현재 공개 분석과 별개입니다.")
+    st.image(str(Path(__file__).resolve().parents[1]/"assets/ai_report.png"))
+    st.stop()
 
 
 @st.cache_data(ttl=300, show_spinner=False)

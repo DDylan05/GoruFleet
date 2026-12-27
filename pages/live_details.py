@@ -3,7 +3,8 @@ import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
-from utils.daily_forecast import baseline_for, eligible_forecasts, paired_totals, recent_pairs
+from utils.live_views import baseline_for, eligible_forecasts
+from utils.daily_forecast import paired_totals, recent_pairs
 from utils.daily_model_pipeline import DATA_DIR, STATION_PATH
 from utils.live_analysis import REFRESH_SECONDS
 from utils.live_display_history import day_bounds, day_stock

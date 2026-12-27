@@ -4,6 +4,7 @@ import shutil
 import uuid
 
 import streamlit as st
+from utils.public_snapshot import public_mode
 
 from utils import promotion_simulator as promotion_simulator
 
@@ -133,11 +134,12 @@ def render_promotion_settings() -> None:
 
         submitted = st.form_submit_button(
             "설정 저장 및 시뮬레이션 재실행",
+            disabled=public_mode(),
             type="primary",
             use_container_width=True,
         )
 
-    if not submitted:
+    if public_mode() or not submitted:
         return
 
     new_settings = {

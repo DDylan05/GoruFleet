@@ -1,6 +1,7 @@
 """Promotion scenarios built from the shared live operating analysis."""
 import pandas as pd
 import streamlit as st
+from utils.public_snapshot import public_mode
 import streamlit.components.v1 as components
 
 from utils.live_analysis import LIVE_STAGES, REFRESH_SECONDS
@@ -81,8 +82,11 @@ def render_promotion():
         left, right = st.columns([1, 1.35], gap="large")
         with left:
             st.markdown("**공급·수요 정류소 이동 관계 지도**")
-            js_key = get_kakao_map_js_key()
-            if js_key:
+            js_key = None if public_mode() else get_kakao_map_js_key()
+            if public_mode():
+                from utils.offline_map import promotion_map
+                promotion_map(plan,analysis.stations)
+            elif js_key:
                 try:
                     components.html(create_promotion_kakao_map_html(plan, js_key), height=510, scrolling=False)
                 except (OSError, ValueError, KeyError):

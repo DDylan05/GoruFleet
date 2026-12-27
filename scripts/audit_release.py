@@ -41,7 +41,12 @@ def main():
         chunks = [data]
         if zipfile.is_zipfile(io.BytesIO(data)):
             with zipfile.ZipFile(io.BytesIO(data)) as archive:
-                chunks.extend(archive.read(n) for n in archive.namelist() if n.endswith((".xml",".rels")))
+                chunks.extend(archive.read(n) for n in archive.namelist() if n.endswith((".xml",".rels",".json")))
+                for name in archive.namelist():
+                    if name.endswith(".parquet"):
+                        import pandas as pd
+                        frame = pd.read_parquet(io.BytesIO(archive.read(name)))
+                        chunks.append(frame.to_json(force_ascii=False, date_format="iso").encode())
         if data.lstrip().startswith(b"{") and b'"cells"' in data:
             try:
                 chunks.append(str(json.loads(data)["cells"]).encode())
