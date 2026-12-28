@@ -13,7 +13,7 @@ from streamlit.testing.v1 import AppTest
 from utils import live_analysis, live_refresh
 from utils.kma_weather import KST
 from utils.live_display_history import read_day_records
-from utils.live_views import hourly_usage, station_label, usage_slot_counts, usage_figure, weather_figure
+from utils.live_views import daily_demand_chart_data, hourly_usage, station_label, usage_slot_counts, usage_figure, weather_figure
 from utils.promotion_simulator import load_current_promotion_settings
 from utils.relocation_route_ui import create_work_order_excel
 
@@ -69,8 +69,8 @@ class LiveDashboardTests(unittest.TestCase):
             "직접 재배치 계획", "AI 운영 진단 보고서", "시스템 설정",
         ])
         metrics = {item.label: item.value for item in app.metric}
-        self.assertIn("현재 시각(KST)", metrics)
-        self.assertEqual(app.selectbox(key="live_dashboard_basis_hour").options[0], "09:00 · 최신")
+        self.assertNotIn("현재 시각(KST)", metrics)
+        self.assertEqual(app.selectbox(key="live_dashboard_basis_hour").options[0], "09:00")
         for label in ("공급 부족 정류소", "공급 과잉 정류소", "적정 정류소", "예상 미충족 대여 수요"):
             self.assertTrue(any(label in item.value for item in app.markdown))
         self.assertFalse(any("재고 미확인" in item.value or "강서 AWS" in item.value for item in app.caption))
@@ -93,7 +93,7 @@ class LiveDashboardTests(unittest.TestCase):
         self.assertEqual([item.label for item in app.tabs], ["전체 운영 추이", "정류소별 운영 현황", "정류소별 상세 분석"])
         detail_metrics = {item.label: item.value for item in app.metric}
         self.assertEqual(detail_metrics["재고 수집 시각"], metrics["재고 수집 시각"])
-        self.assertEqual(app.selectbox(key="live_details_basis_day").options[0], f"{self.day} · 최신")
+        self.assertEqual(app.selectbox(key="live_details_basis_day").options[0], str(self.day))
         self.assertIn("ST-1069", app.selectbox(key="live_detail_station").options)
         self.assertNotIn("ST-1069 · ST-1069", app.selectbox(key="live_detail_station").options)
         self.assertTrue(any(item.label == "재고 범위 산출 근거 확인" for item in app.get("expander")))
@@ -135,7 +135,12 @@ class LiveDashboardTests(unittest.TestCase):
             app.button(key="live_route_request").click().run()
             self.assertFalse(app.exception)
             route.assert_called_once()
-            self.assertTrue(any("도로 경로 1.4km" in item.value for item in app.caption))
+            summary = next(item.value for item in app.caption if "도로 경로 1.4km" in item.value)
+            self.assertIn("작업 묶음", summary)
+            self.assertIn("이동 예정량", summary)
+            self.assertIn("방문", summary)
+            self.assertNotIn("분", summary)
+            self.assertFalse(any("작업 배정 차량" in item.value for item in app.caption))
 
         with patch("utils.live_dashboard_data.read_dashboard_window", return_value=self.live) as historical, patch(
             "utils.live_operations.load_neon_database_url", return_value="FIXTURE",
@@ -149,7 +154,7 @@ class LiveDashboardTests(unittest.TestCase):
             historical.assert_called_once()
         app.switch_page("pages/live_dashboard.py").run()
         self.assertFalse(app.exception)
-        self.assertEqual(app.selectbox(key="live_dashboard_basis_day").options[0], f"{self.day} · 최신")
+        self.assertEqual(app.selectbox(key="live_dashboard_basis_day").options[0], str(self.day))
         with patch("utils.operations_assistant._stream_nvidia") as llm:
             app.switch_page("pages/ai_report.py").run()
             self.assertFalse(app.exception)
@@ -178,7 +183,8 @@ class LiveDashboardTests(unittest.TestCase):
             app.switch_page("pages/live_promotion.py").run()
             self.assertFalse(app.exception)
             self.assertTrue(app.button(key="confirm_promotion").disabled)
-            app.selectbox(key="live_promotion_basis_hour").set_value(-1).run()
+            app.button(key="refresh_live_analysis").click().run()
+            self.assertEqual(app.selectbox(key="live_promotion_basis_hour").value, 9)
             self.assertFalse(app.exception)
             self.assertFalse(app.button(key="confirm_promotion").disabled)
 
@@ -268,7 +274,7 @@ class LiveDashboardTests(unittest.TestCase):
         for page in ("live_dashboard", "live_details", "live_promotion", "live_relocation"):
             app.switch_page(f"pages/{page}.py").run()
             self.assertFalse(app.exception)
-            self.assertEqual(app.selectbox(key=f"{page}_basis_hour").options[0], "09:00 · 최신")
+            self.assertEqual(app.selectbox(key=f"{page}_basis_hour").options[0], "09:00")
         self.reader.assert_not_called()
 
     def test_legacy_cached_analysis_renders_and_can_refresh_coverage(self):
@@ -392,6 +398,23 @@ class SharedAnalysisTests(unittest.TestCase):
 
 
 class DashboardChartTests(unittest.TestCase):
+    def test_rolling_chart_fills_only_with_saved_baseline_and_keeps_an_uncovered_hour_blank(self):
+        day = pd.Timestamp("2026-12-21")
+        events = pd.DataFrame({"hour": [0, 1], "rent": [0, 2], "return": [3, 1]})
+        fields = ["대여소_ID", "기준_시간대", "대여예측건수", "반납예측건수"]
+        baseline = pd.DataFrame([("A", 0, 5, 6), ("A", 1, 5, 6), ("B", 1, 1, 2)], columns=fields)
+        updated = pd.DataFrame([("A", 1, 8, 9), ("A", 2, 3, 4)], columns=fields)
+
+        usage, standard = daily_demand_chart_data(events, updated, baseline, day)
+
+        self.assertEqual(usage["대여예측건수"].iloc[:3].tolist(), [5, 9, 3])
+        self.assertEqual(usage["반납예측건수"].iloc[:3].tolist(), [6, 11, 4])
+        self.assertEqual(usage["기준예측_보완"].iloc[:3].tolist(), [1, 1, 0])
+        self.assertTrue(pd.isna(usage.loc[3, "대여예측건수"]))
+        self.assertEqual(standard.loc[1, "대여예측건수"], 6)
+        figure = usage_figure(usage, standard, day, kind="대여")
+        self.assertIn("갱신 예측 대여 (기준 포함)", [trace.name for trace in figure.data])
+
     def test_carryover_return_does_not_fill_missing_source_hours(self):
         from types import SimpleNamespace
 

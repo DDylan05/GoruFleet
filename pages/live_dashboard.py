@@ -11,7 +11,7 @@ from utils.live_analysis import REFRESH_SECONDS, load_operating_stations
 from utils.live_data_probe import KST
 from utils.kakao_station_map import render_priority_station_list
 from utils.live_views import (
-    format_count, hourly_usage, load_current_aws_weather, render_imbalance_map,
+    daily_demand_chart_data, format_count, load_current_aws_weather, render_imbalance_map,
     operating_day_forecasts, plot_chart, render_live_header, station_display_name, station_label, usage_figure, weather_figure, render_status_cards, with_station_names,
 )
 from utils.operations_detail_charts import render_recent_usage_comparison
@@ -177,8 +177,7 @@ def render_dashboard():
     events = analysis.events
     if not analysis.prediction.empty:
         events = events.loc[events["station_id"].isin(analysis.prediction["대여소_ID"])]
-    usage = hourly_usage(events, updated, analysis.day)
-    standard = hourly_usage(events.iloc[:0], baseline, analysis.day)
+    usage, standard = daily_demand_chart_data(events, updated, baseline, analysis.day)
     left, right = st.columns(2, gap="large")
     with left:
         st.subheader(CHART_TITLE)

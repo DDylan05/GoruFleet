@@ -151,26 +151,31 @@ def render_history():
                for day in (selected, compare)}
     peak = pd.concat(by_date.values()).max().max()
     shared_scale = [0, max(1, float(peak) * 1.1)] if pd.notna(peak) else [0, 1]
+    hours = pd.date_range("2000-01-01", periods=24, freq="h")
     for area, (field, label, colors) in zip(st.columns(2),
             (("rent", "대여", ("#447DB8", "#E68A32")), ("return", "반납", ("#269B83", "#E56D63"))), strict=True):
         chart = go.Figure()
-        for date, color in zip((selected, compare), colors, strict=True):
-            if first != second or date == selected:
-                chart.add_vline(x=selected_hours[date], line_color=color if first != second else "#64748B",
+        for day, role, color in zip((selected, compare), ("조회일", "비교일"), colors, strict=True):
+            if first != second or day == selected:
+                chart.add_vline(x=hours[selected_hours[day]], line_color=color if first != second else "#64748B",
                                 line_width=2, line_dash="dot")
-            by_hour = by_date[date]
-            if by_hour[field].notna().any():
-                chart.add_scatter(x=by_hour.index, y=by_hour[field], name=f"{date:%m-%d}",
-                                  line={"color": color, "dash": "solid"}, mode="lines+markers", connectgaps=False)
-        if chart.data:
-            chart.update_layout(title=f"실제 {label}", hovermode="x unified", height=355,
-                                xaxis={"title": "시간대", "range": [-.5, 23.5],
-                                       "tickvals": list(range(0, 24, 3)), "ticktext": [f"{h:02d}:00" for h in range(0, 24, 3)]},
-                                yaxis={"title": "이용 건수", "range": shared_scale, "tickformat": "d"},
-                                legend=TOP_LEGEND)
-            plot_chart(chart, area=area, key=f"live_history_comparison_{field}")
-        else:
+            observed = by_date[day][field]
+            chart.add_scatter(
+                x=hours, y=observed, name=f"{role} {day:%m-%d}", showlegend=True,
+                line={"color": color, "dash": "solid"}, mode="lines+markers", connectgaps=False,
+                hovertemplate="%{y:,.0f}건",
+                visible=True if observed.notna().any() else "legendonly",
+            )
+        if not any(trace.visible is True for trace in chart.data):
             area.info(f"선택한 두 날짜의 {label} 실적을 확인하지 못했습니다.")
+        chart.update_layout(
+            title=f"실제 {label}", hovermode="x unified", height=355, showlegend=True,
+            xaxis={"title": "시간대", "type": "date", "range": [hours[0] - pd.Timedelta(minutes=30), hours[-1] + pd.Timedelta(minutes=30)],
+                   "tickvals": hours[::3], "tickformat": "%H:%M", "hoverformat": "%H:%M"},
+            yaxis={"title": "이용 건수", "range": shared_scale, "tickformat": "d"},
+            legend=TOP_LEGEND,
+        )
+        plot_chart(chart, area=area, key=f"live_history_comparison_{field}")
     st.subheader("최근 7일 운영 기록")
     st.dataframe(summary.drop(columns="재고 관측 시각"), hide_index=True)
 

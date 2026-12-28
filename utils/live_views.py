@@ -26,8 +26,6 @@ from utils.promotion_map import get_kakao_map_js_key
 from utils.weather_prediction_inputs import read_stored_forecasts, select_forecasts
 
 STAGE_STATE = "live_policy_stage"
-LATEST_LABEL = "최신"
-LATEST_HOUR = -1
 
 
 def plot_chart(figure, *, area=st, **kwargs):
@@ -64,23 +62,25 @@ def select_operating_basis(date_area, hour_area, view, page_key):
         return view
     days = sorted({day for day, _ in records}, reverse=True)
     saved_day, saved_hour = st.session_state.get("operating_basis", (None, None))
-    st.session_state[f"{page_key}_basis_day"] = saved_day if saved_day in days else LATEST_LABEL
-    selected_date = date_area.selectbox(
-        "운영 기준일", [LATEST_LABEL, *days], index=None,
-        format_func=lambda day: f"{latest_key[0]} · {LATEST_LABEL}" if day == LATEST_LABEL else str(day),
-        key=f"{page_key}_basis_day", on_change=_save_basis_day, args=(page_key,),
+    day = saved_day if saved_day in days else latest_key[0]
+    day_key = f"{page_key}_basis_day"
+    if day_key in st.session_state and st.session_state[day_key] != day:
+        st.session_state[day_key] = day
+    day = date_area.selectbox(
+        "운영 기준일", days, index=days.index(day), format_func=str,
+        key=day_key, on_change=_save_basis_day, args=(page_key, latest_key),
     )
-    day = latest_key[0] if selected_date == LATEST_LABEL else selected_date
     hours = sorted([hour for date, hour in records if date == day], reverse=True)
-    hour_options = [LATEST_HOUR, *[h for h in hours if h != latest_key[1]]] if selected_date == LATEST_LABEL else hours
-    st.session_state[f"{page_key}_basis_hour"] = saved_hour if saved_hour in hour_options else hour_options[0]
-    selected_hour = hour_area.selectbox(
-        "분석 기준 시간대", hour_options,
-        index=None,
-        format_func=lambda hour: f"{latest_key[1]:02d}:00 · {LATEST_LABEL}" if hour == LATEST_HOUR else f"{hour:02d}:00",
-        key=f"{page_key}_basis_hour", on_change=_save_basis_hour, args=(page_key,),
+    hour = saved_hour if saved_day == day and saved_hour in hours else hours[0]
+    hour_key = f"{page_key}_basis_hour"
+    if hour_key in st.session_state and st.session_state[hour_key] != hour:
+        st.session_state[hour_key] = hour
+    hour = hour_area.selectbox(
+        "분석 기준 시간대", hours, index=hours.index(hour),
+        format_func=lambda value: f"{value:02d}:00",
+        key=hour_key, on_change=_save_basis_hour, args=(page_key, latest_key),
     )
-    key = (day, latest_key[1] if selected_hour == LATEST_HOUR else selected_hour)
+    key = day, hour
     if key == latest_key:
         return view
     try:
@@ -89,15 +89,20 @@ def select_operating_basis(date_area, hour_area, view, page_key):
         return LiveAnalysisView(None, view.last_attempt, "선택한 분석 기록을 읽을 수 없습니다.")
 
 
-def _save_basis_day(page_key):
-    st.session_state["operating_basis"] = (st.session_state[f"{page_key}_basis_day"], None)
-    st.session_state.pop(f"{page_key}_basis_hour", None)
+def _save_basis_day(page_key, latest_key):
+    day = st.session_state[f"{page_key}_basis_day"]
+    st.session_state["operating_basis"] = (None if day == latest_key[0] else day, None)
 
 
-def _save_basis_hour(page_key):
-    st.session_state["operating_basis"] = (
+def _save_basis_hour(page_key, latest_key):
+    key = (
         st.session_state[f"{page_key}_basis_day"], st.session_state[f"{page_key}_basis_hour"]
     )
+    st.session_state["operating_basis"] = (None, None) if key == latest_key else key
+
+
+def _reset_operating_basis():
+    st.session_state.pop("operating_basis", None)
 
 
 @st.cache_resource(show_spinner=False)
@@ -285,6 +290,7 @@ def render_status_cards(analysis):
 
 def render_live_header(title: str, assistant_page: str, *, compact: bool = False, subtitle=None, select_basis=False):
     now = datetime.now(KST)
+    show_clock = assistant_page != "live_dashboard"
     with st.container(key="live_dashboard_header" if compact else None):
         if compact:
             st.markdown(
@@ -295,7 +301,8 @@ def render_live_header(title: str, assistant_page: str, *, compact: bool = False
                 </style>""", unsafe_allow_html=True,
             )
             title_col, *clocks, refresh_col = st.columns(
-                [3.25, 1.15, 1.1, 1.05, 1, 1.28], gap="small", vertical_alignment="center",
+                [3.25, 1.15, 1.1, 1.05, *([1] if show_clock else []), 1.28],
+                gap="small", vertical_alignment="center",
             )
             refresh_area = refresh_col.container(horizontal=True, horizontal_alignment="right")
         else:
@@ -305,8 +312,12 @@ def render_live_header(title: str, assistant_page: str, *, compact: bool = False
                 render_page_title(title)
                 if subtitle:
                     st.caption(subtitle)
-        refresh = refresh_area.button("최신 분석 갱신", key="refresh_live_analysis", disabled=public_mode(),
-                                      help="Neon에 저장된 재고·실적과 예측 파일을 다시 읽습니다. 재고 API 수집은 별도 작업입니다.")
+        refresh = refresh_area.button(
+            "최신 분석 갱신", key="refresh_live_analysis", disabled=public_mode(),
+            on_click=_reset_operating_basis,
+            help=("공개 데모의 저장 스냅샷은 새 발행본을 배포하면 갱신됩니다." if public_mode()
+                  else "최신 정상 발행본으로 돌아갑니다. 새 발행은 로컬 예측 작업에서 수행합니다."),
+        )
         view = get_live_store().get(now, force=refresh)
         latest = view.analysis
         if select_basis and latest is not None:
@@ -324,7 +335,8 @@ def render_live_header(title: str, assistant_page: str, *, compact: bool = False
                 clocks[0].metric("운영 기준일", "미확인" if analysis is None else analysis.day.strftime("%Y-%m-%d"))
                 clocks[1].metric("분석 기준 시간대", reference)
             clocks[2].metric("재고 수집 시각", format_time(None if analysis is None else analysis.observed_at))
-            clocks[3].metric("현재 시각(KST)", now.strftime("%H:%M:%S"))
+            if show_clock:
+                clocks[3].metric("현재 시각(KST)", now.strftime("%H:%M:%S"))
 
 
     if analysis is None:
@@ -348,6 +360,21 @@ def hourly_usage(events: pd.DataFrame, prediction: pd.DataFrame, day: pd.Timesta
     table = pd.DataFrame(index=pd.RangeIndex(24, name="hour")).join(actual).join(estimate)
     table["시각"] = day + pd.to_timedelta(table.index, unit="h")
     return table
+
+
+def daily_demand_chart_data(events, updated, baseline, day):
+    """Fill missing rolling forecasts with saved day-ahead values for the same station and hour."""
+    standard = hourly_usage(events.iloc[:0], baseline, day)
+    if updated.empty or baseline.empty:
+        return hourly_usage(events, updated, day), standard
+
+    keys = ["대여소_ID", "기준_시간대"]
+    updated_keys = pd.MultiIndex.from_frame(updated[keys])
+    supplement = baseline.loc[~pd.MultiIndex.from_frame(baseline[keys]).isin(updated_keys)]
+    combined = pd.concat([updated, supplement], ignore_index=True)
+    usage = hourly_usage(events, combined, day)
+    usage["기준예측_보완"] = supplement.groupby("기준_시간대").size().reindex(usage.index, fill_value=0)
+    return usage, standard
 
 
 @st.cache_data(ttl=300, show_spinner=False)
@@ -431,8 +458,17 @@ def usage_figure(usage, baseline, day, *, kind=None):
             figure.add_bar(x=usage["시각"], y=usage[actual], name=f"실제 {name}", marker_color=light)
         for source, label, dash in ((baseline, "일일 기준", "solid"), (usage, "갱신", "dash")):
             if source[forecast].notna().any():
-                figure.add_scatter(x=source["시각"], y=source[forecast], name=f"{label} 예측 {name}",
-                                   mode="lines+markers", connectgaps=False, line=dict(color=color, dash=dash))
+                baseline_rows = source.get("기준예측_보완") if source is usage else None
+                trace_options = {}
+                if baseline_rows is not None and baseline_rows.gt(0).any():
+                    trace_options = {
+                        "customdata": baseline_rows.fillna(0),
+                        "hovertemplate": "%{y:,.1f}건<br>일일 기준 예측 보완 %{customdata:d}개 정류소",
+                    }
+                suffix = " (기준 포함)" if trace_options else ""
+                figure.add_scatter(x=source["시각"], y=source[forecast], name=f"{label} 예측 {name}{suffix}",
+                                   mode="lines+markers", connectgaps=False, line=dict(color=color, dash=dash),
+                                   **trace_options)
     figure.update_yaxes(title_text=f"{kind or '이용'} 건수", rangemode="tozero")
     return format_day_chart(figure, day).update_layout(height=300, margin=dict(t=52, b=28, l=5, r=8))
 

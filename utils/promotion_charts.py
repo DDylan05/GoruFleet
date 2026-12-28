@@ -6,6 +6,8 @@ import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 import streamlit as st
 
+MILEAGE_COLOR = "#C13838"
+
 STAGE_COLORS = {1: "#447DB8", 2: "#E3A23B", 3: "#269B83"}
 
 
@@ -137,20 +139,20 @@ def stage_figures(metrics):
     movement = make_subplots(specs=[[{"secondary_y": True}]])
     movement.add_bar(x=labels, y=metrics["기대 이동량"], name="기대 이동량",
                      marker_color=[STAGE_COLORS[stage] for stage in metrics.index],
-                     texttemplate="%{y:,.1f}대", textposition="outside", cliponaxis=False, secondary_y=False)
+                     texttemplate="%{y:,.1f}대", textposition="inside", insidetextanchor="start", secondary_y=False)
     movement.add_scatter(x=labels, y=metrics["예상 마일리지 비용"], name="예상 마일리지 비용",
-                         mode="lines+markers", line={"color": "#793A91", "width": 3},
+                         mode="lines+markers", line={"color": MILEAGE_COLOR, "width": 3},
                          hovertemplate="%{y:,.0f}원<extra>예상 마일리지 비용</extra>", secondary_y=True)
     movement.update_yaxes(title_text="기대 이동량(대)", rangemode="tozero", secondary_y=False)
     movement.update_yaxes(title_text="예상 마일리지 비용(원)", rangemode="tozero", showgrid=False, secondary_y=True)
     effect = go.Figure()
     for name, color in (("모의 부족량 감소율", "#E45756"), ("모의 초과량 감소율", "#2878A5")):
         effect.add_bar(x=labels, y=metrics[name], name=name, marker_color=color, texttemplate="%{y:.1f}%",
-                       textposition="outside", cliponaxis=False)
-    effect.update_layout(barmode="group")
+                       textposition="inside", insidetextanchor="middle")
+    effect.update_layout(barmode="group", bargroupgap=.14)
     effect.update_yaxes(title_text="모의 기준 대비 감소율", ticksuffix="%")
     for figure in (movement, effect):
-        figure.update_layout(height=380, margin={"l": 12, "r": 18, "t": 80, "b": 12}, legend=dict(orientation="h", x=1, xanchor="right", y=1.05, yanchor="bottom"))
+        figure.update_layout(height=380, uniformtext=dict(minsize=11, mode="hide"), margin={"l": 12, "r": 18, "t": 80, "b": 12}, legend=dict(orientation="h", x=1, xanchor="right", y=1.05, yanchor="bottom"))
     return movement, effect
 
 
@@ -177,10 +179,10 @@ def movement_figures(plans, settings):
     connections = go.Figure(go.Bar(
         x=labels, y=[amount / size if size else None for amount, size in zip(expected, sizes, strict=True)],
         marker_color=[STAGE_COLORS[stage] for stage in plans], customdata=list(zip(expected, sizes, strict=True)),
-        texttemplate="%{y:.2f}", textposition="outside", cliponaxis=False,
+        texttemplate="%{y:.2f}", textposition="inside",
         hovertemplate="연결당 기대 이동량 %{y:.2f}대<br>전체 기대 이동량 %{customdata[0]:,.1f}대<br>연결 %{customdata[1]:,}건<extra></extra>",
     ))
     connections.update_yaxes(title_text="연결 1건당 기대 이동량(대)", rangemode="tozero")
     for figure in (distributions, connections):
-        figure.update_layout(height=380, margin={"l": 12, "r": 18, "t": 80, "b": 12}, legend=dict(orientation="h", x=1, xanchor="right", y=1.05, yanchor="bottom"))
+        figure.update_layout(height=380, uniformtext=dict(minsize=11, mode="hide"), margin={"l": 12, "r": 18, "t": 80, "b": 12}, legend=dict(orientation="h", x=1, xanchor="right", y=1.05, yanchor="bottom"))
     return distributions, connections

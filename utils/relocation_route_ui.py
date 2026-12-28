@@ -189,7 +189,7 @@ def attach_station_coordinates(visit_df, *, stations=None):
 
     return visits
 
-def create_kakao_map_html(route_info, vehicle_visits, js_key, *, common_bounds=None):
+def create_kakao_map_html(route_info, vehicle_visits, js_key, *, common_bounds=None, height=440):
 
     route_points = route_info["route_points"]
 
@@ -241,12 +241,12 @@ def create_kakao_map_html(route_info, vehicle_visits, js_key, *, common_bounds=N
             #map-wrap {
                 position: relative;
                 width: 100%;
-                height: 440px;
+                height: __MAP_HEIGHT__px;
             }
 
             #map {
                 width: 100%;
-                height: 440px;
+                height: __MAP_HEIGHT__px;
                 border-radius: 8px;
             }
 
@@ -452,6 +452,7 @@ def create_kakao_map_html(route_info, vehicle_visits, js_key, *, common_bounds=N
     </html>
     """
 
+    html = html.replace("__MAP_HEIGHT__", str(int(height)))
     html = html.replace("__JS_KEY__",escape(js_key, quote=True))
 
     html = html.replace("__ROUTE_DATA__", route_json)

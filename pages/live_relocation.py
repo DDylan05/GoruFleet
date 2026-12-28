@@ -13,6 +13,9 @@ from utils.relocation_route_ui import (
 )
 
 
+ROUTE_MAP_HEIGHT = 570
+
+
 def route_bounds(visits, routes):
     coordinates = pd.concat([visits[["위도", "경도"]], *(route["route_points"][["위도", "경도"]] for route in routes.values())]).dropna()
     low, high = coordinates.min(), coordinates.max()
@@ -103,9 +106,11 @@ def render_relocation():
         with card:
             show_status_kpi_card(label, format_count(value), color)
     st.subheader("차량별 경로 및 작업 배치")
-    vehicle = st.radio("차량 선택", [1, 2], format_func=lambda value: f"차량 {value}",
-                       horizontal=True, key="live_vehicle_selector")
-    st.caption(f"작업 배정 차량 {plan['차량번호'].nunique()}대")
+    with st.container(horizontal=True, vertical_alignment="bottom"):
+        vehicle = st.radio("차량 선택", [1, 2], format_func=lambda value: f"차량 {value}",
+                           horizontal=True, key="live_vehicle_selector")
+        request = st.button("카카오 도로 경로 조회", key="live_route_request",
+                            disabled=public_mode() or historical or plan.empty)
     jobs = plan.loc[plan["차량번호"].eq(vehicle)]
     left, right = st.columns([1, 1.05], gap="large")
     if not plan.empty:
@@ -133,7 +138,6 @@ def render_relocation():
     route_columns = ["차량번호", "공급정류소_ID", "수요정류소_ID", "이동수량"]
     key = (*basis, tuple(plan[route_columns].itertuples(index=False, name=None)))
     with left:
-        request = st.button("카카오 도로 경로 조회", key="live_route_request", disabled=public_mode() or historical)
         if not (public_mode() or historical) and (request or refresh):
             st.session_state["live_vehicle_routes"] = (key, *build_vehicle_routes(visits))
         stored = st.session_state.get("live_vehicle_routes")
@@ -144,24 +148,25 @@ def render_relocation():
         if stops.empty:
             st.info("배정된 작업이 없습니다.")
         else:
-            st.caption(f"작업 묶음 {len(jobs):,}건 · 이동 예정량 {jobs['이동수량'].sum():,}대 · 방문 {len(stops):,}곳")
+            summary = f"작업 묶음 {len(jobs):,}건 · 이동 예정량 {jobs['이동수량'].sum():,}대 · 방문 {len(stops):,}곳"
             route = routes.get(vehicle)
             if route is None:
                 if vehicle in errors:
                     st.warning(errors[vehicle])
                 route = {"route_points": stops[["위도", "경도"]], "distance_m": None, "marker_only": True}
             if route["distance_m"] is not None:
-                st.caption(f"도로 경로 {route['distance_m'] / 1000:,.1f}km · {route['duration_sec'] / 60:,.0f}분")
+                summary += f" · 도로 경로 {route['distance_m'] / 1000:,.1f}km"
+            elif not js_key:
+                summary += " · 정류소 간 직선 연결"
+            st.caption(summary)
             if js_key:
-                html = create_kakao_map_html(route, stops, js_key, common_bounds=common_bounds)
-                components.html(html, height=460, scrolling=False)
+                html = create_kakao_map_html(route, stops, js_key, common_bounds=common_bounds, height=ROUTE_MAP_HEIGHT)
+                components.html(html, height=ROUTE_MAP_HEIGHT, scrolling=False)
             else:
                 from utils.offline_map import coordinate_map
                 points = stops.rename(columns={"정류소_ID": "id", "정류소명": "name"})
-                if route["distance_m"] is None:
-                    st.caption("차량 방문 순서 · 정류소 간 직선 연결")
                 coordinate_map(points, f"visits_{vehicle}", paths=[route["route_points"]], status="방문유형",
-                               height=460, bounds=common_bounds, hover_fields=("방문순서", "작업수량"),
+                               height=ROUTE_MAP_HEIGHT, bounds=common_bounds, hover_fields=("방문순서", "작업수량"),
                                hover_template="%{customdata[2]}번 · %{customdata[0]} %{customdata[1]}<br>"
                                               "작업 %{customdata[3]}대<extra>%{fullData.name}</extra>")
     st.divider()

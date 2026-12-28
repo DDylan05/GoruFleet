@@ -7,7 +7,7 @@ import streamlit.components.v1 as components
 from utils.live_analysis import LIVE_STAGES, REFRESH_SECONDS
 from utils.live_views import STAGE_STATE, live_stage, plan_totals, plot_chart, render_live_header
 from utils.promotion_charts import (
-    build_promotion_settings_display, movement_figures, scenario_metrics, show_promotion_kpi_card, stage_figures,
+    MILEAGE_COLOR, build_promotion_settings_display, movement_figures, scenario_metrics, show_promotion_kpi_card, stage_figures,
 )
 from utils.promotion_map import create_promotion_kakao_map_html, get_kakao_map_js_key
 from utils.promotion_simulator import DEFAULT_PROMOTION_SETTINGS, load_current_promotion_settings
@@ -55,7 +55,7 @@ def render_promotion():
         st.dataframe(build_promotion_settings_display(DEFAULT_PROMOTION_SETTINGS, settings), hide_index=True)
     st.subheader("선택 시나리오 주요 지표")
     for card, (label, fmt, color) in zip(st.columns(4), (
-        ("기대 이동량", ",.1f", "#447DB8"), ("예상 마일리지 비용", ",.0f", "#269B83"),
+        ("기대 이동량", ",.1f", "#447DB8"), ("예상 마일리지 비용", ",.0f", MILEAGE_COLOR),
         ("모의 부족량 감소율", ".2f", "#E3A23B"), ("모의 초과량 감소율", ".2f", "#8B6BCB"),
     ), strict=True):
         value = comparison.at[stage, label]

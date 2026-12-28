@@ -79,7 +79,15 @@ class PublicSnapshotTest(unittest.TestCase):
             app.selectbox(key="history_primary_hour").select_index(0).run()
             check()
             self.assertTrue(app.dataframe)
+            for node in app.get("plotly_chart"):
+                chart = json.loads(node.proto.spec)
+                self.assertEqual(chart["layout"]["xaxis"]["hoverformat"], "%H:%M")
+                self.assertEqual([row["name"].split()[0] for row in chart["data"]], ["조회일", "비교일"])
             page("live_promotion")
+            promotion_chart = next(node for node in app.get("plotly_chart") if node.proto.id.endswith("live_promotion_stages"))
+            series = json.loads(promotion_chart.proto.spec)["data"]
+            self.assertEqual(series[0]["textposition"], "inside")
+            self.assertEqual(series[1]["line"]["color"], "#C13838")
             app.radio(key="live_promotion_stage_widget").set_value(2).run()
             app.button(key="confirm_promotion").click().run()
             app.button(key="apply_promotion").click().run()
