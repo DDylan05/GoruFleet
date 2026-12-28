@@ -5,7 +5,7 @@ from utils.public_snapshot import public_mode
 import streamlit.components.v1 as components
 
 from utils.live_analysis import LIVE_STAGES, REFRESH_SECONDS
-from utils.live_views import STAGE_STATE, live_stage, plan_totals, render_live_header
+from utils.live_views import STAGE_STATE, live_stage, plan_totals, plot_chart, render_live_header
 from utils.promotion_charts import (
     build_promotion_settings_display, movement_figures, scenario_metrics, show_promotion_kpi_card, stage_figures,
 )
@@ -36,7 +36,7 @@ def confirm_scenario(key, stage, totals):
 
 @st.fragment(run_every=REFRESH_SECONDS)
 def render_promotion():
-    analysis = render_live_header("프로모션 시뮬레이션", "live_promotion", compact=True)
+    analysis = render_live_header("프로모션 시뮬레이션", "live_promotion", compact=True, select_basis=True)
     if analysis is None:
         return
     stage = st.radio("프로모션 단계", LIVE_STAGES, index=LIVE_STAGES.index(live_stage()),
@@ -66,15 +66,15 @@ def render_promotion():
     base, effect = st.columns(2, gap="large")
     movement, reductions = stage_figures(comparison)
     base.markdown("**단계별 기대 이동량 및 예상 마일리지 비용**")
-    base.plotly_chart(movement, key="live_promotion_stages")
+    plot_chart(movement, area=base, key="live_promotion_stages")
     effect.markdown("**단계별 모의 부족량·초과량 감소율**")
-    effect.plotly_chart(reductions, key="live_promotion_effect")
+    plot_chart(reductions, area=effect, key="live_promotion_effect")
     distance, links = st.columns(2, gap="large")
     distribution, connections = movement_figures({value: analysis.responses[value]["promotion"] for value in comparison.index}, settings)
     distance.markdown("**거리 구간별 기대 이동량 분포**")
-    distance.plotly_chart(distribution, key="live_promotion_distances")
+    plot_chart(distribution, area=distance, key="live_promotion_distances")
     links.markdown("**연결 1건당 기대 이동량**")
-    links.plotly_chart(connections, key="live_promotion_connections")
+    plot_chart(connections, area=links, key="live_promotion_connections")
     st.subheader(f"{analysis.reference_at:%H}시 정류소 간 이동 계획")
     if plan.empty:
         st.info("현재 정책 조건을 충족하는 프로모션 이동이 없습니다.")
@@ -83,16 +83,14 @@ def render_promotion():
         with left:
             st.markdown("**공급·수요 정류소 이동 관계 지도**")
             js_key = None if public_mode() else get_kakao_map_js_key()
-            if public_mode():
-                from utils.offline_map import promotion_map
-                promotion_map(plan,analysis.stations)
-            elif js_key:
+            if js_key:
                 try:
                     components.html(create_promotion_kakao_map_html(plan, js_key), height=510, scrolling=False)
                 except (OSError, ValueError, KeyError):
                     st.warning("이동 계획을 카카오 지도에 표시할 수 없습니다.")
             else:
-                st.caption("카카오 지도 키를 설정하면 정류소 간 이동 관계를 표시합니다.")
+                from utils.offline_map import promotion_map
+                promotion_map(plan, analysis.stations)
         with right:
             st.markdown("**시간대별 이동 계획 요약**")
             columns = {"기준시각": "기준 시각", "공급정류소": "공급 정류소", "수요정류소": "수요 정류소",
@@ -110,7 +108,9 @@ def render_promotion():
     with st.container(horizontal=True, vertical_alignment="center"):
         st.subheader("프로모션 실행")
         st.caption(f"검토에 적용한 시나리오: {live_stage()}단계")
-    if st.button("선택한 시나리오 확인", type="primary", key="confirm_promotion") or st.session_state.get("live_review_prompt") == key:
+    historical = st.session_state["live_promotion_historical"]
+    confirm = st.button("선택한 시나리오 확인", type="primary", key="confirm_promotion", disabled=historical)
+    if not historical and (confirm or st.session_state.get("live_review_prompt") == key):
         confirm_scenario(key, stage, totals)
 
 

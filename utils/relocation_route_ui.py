@@ -142,7 +142,7 @@ def normalize_station_ids(values):
         .str.replace(r"\.0$", "", regex=True)
     )
 
-def attach_station_coordinates(visit_df):
+def attach_station_coordinates(visit_df, *, stations=None):
     visits = visit_df.copy()
 
     # 컬럼명 통일
@@ -171,7 +171,7 @@ def attach_station_coordinates(visit_df):
     if need_coordinates:
         visits = visits.drop(columns=["위도", "경도"],errors="ignore")
 
-        stations = load_station_master()
+        stations = load_station_master() if stations is None else stations.copy()
 
         stations["대여소_ID"] = normalize_station_ids(stations["대여소_ID"])
 

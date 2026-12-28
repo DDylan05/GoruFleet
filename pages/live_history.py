@@ -10,7 +10,11 @@ from utils.live_dashboard_data import read_dashboard_window
 from utils.live_data_probe import KST
 from utils.live_operations import LiveOperationsError, load_neon_database_url
 from utils.live_analysis import load_operating_stations
-from utils.live_views import TOP_LEGEND, format_count, format_time, get_live_store, live_ai_context, station_label
+from utils.live_display_history import observed_station_status
+from utils.live_views import (
+    TOP_LEGEND, analysis_for, analysis_records, format_count, format_time, get_live_store,
+    live_ai_context, plot_chart, station_label,
+)
 from utils.operations_assistant import render_operations_assistant
 from utils.page_header import render_page_title
 
@@ -39,6 +43,21 @@ def build_history_table(data, dates, station_id, hours):
     summary["최신 관측 재고"] = stock.groupby("day")["bike_count"].sum(min_count=1)
     summary["재고 관측 시각"] = stock.groupby("day")["observed_at"].max().map(format_time)
     return summary.reset_index(), events
+
+
+def historical_states(records, key, latest, station):
+    if key not in records:
+        return pd.Series(dtype="string")
+    try:
+        analysis = analysis_for(records, key, latest)
+    except (OSError, KeyError, ValueError):
+        return pd.Series(dtype="string")
+    stock = analysis.latest_stock.rename(columns={"station_id": "대여소_ID", "bike_count": "현재재고"})
+    if station is not None:
+        stock = stock.loc[stock["대여소_ID"].eq(station)]
+    bounds = analysis.reference_rows.reindex(columns=["대여소_ID", "기준_시간대", "하한재고", "상한재고"])
+    actual = observed_station_status(stock.assign(기준_시간대=key[1]), bounds)
+    return actual.set_index("대여소_ID")["운영상태"]
 
 
 def render_history():
@@ -105,12 +124,24 @@ def render_history():
     selected_hours = {day: second if day == compare else first for day in dates}
     summary, events = build_history_table(data, dates, station, selected_hours)
     row = summary.set_index("운영 기준일").loc[selected]
-    cards = st.columns(4)
     other = summary.set_index("운영 기준일").loc[compare]
-    for card, field, unit in zip(cards, ("실제 대여", "실제 반납", "최신 관측 재고", "수집 시간대"), ("건", "건", "대", "/1"), strict=True):
-        card.metric(field, format_count(row[field], unit))
-        card.caption(f"비교일 {second:02d}시 · {format_count(other[field], unit)}")
     view = get_live_store().get(now)
+    records, _ = analysis_records(view.analysis)
+    first_states = historical_states(records, (selected, first), view.analysis, station)
+    second_states = historical_states(records, (compare, second), view.analysis, station)
+    comparable = first_states.index.intersection(second_states.index)
+    counts = [
+        (label, first_states.loc[comparable].eq(state).sum(), second_states.loc[comparable].eq(state).sum(), "개")
+        if len(comparable) else (label, None, None, "개")
+        for label, state in (("공급 부족 정류소 수", "공급부족"), ("공급 과잉 정류소 수", "공급과잉"))
+    ]
+    for card, (label, actual, comparison_value, unit) in zip(st.columns(4), [
+        ("실제 대여량", row["실제 대여"], other["실제 대여"], "건"),
+        ("실제 반납량", row["실제 반납"], other["실제 반납"], "건"), *counts,
+    ], strict=True):
+        difference = f"{actual - comparison_value:+,.0f}{unit}" if pd.notna(actual) and pd.notna(comparison_value) else "미확인"
+        card.metric(f"{label} 차이", difference)
+        card.caption(f"조회일 {format_count(actual, unit)} · 비교일 {format_count(comparison_value, unit)}")
     context = live_ai_context(view.analysis, view.message)
     context["선택 이력"] = {"정류소": station or "강서구 전체", "조회일": str(selected), "비교일": str(compare),
                             "조회 실적": row.to_dict(), "비교 실적": other.to_dict()}
@@ -126,7 +157,7 @@ def render_history():
         for date, color in zip((selected, compare), colors, strict=True):
             if first != second or date == selected:
                 chart.add_vline(x=selected_hours[date], line_color=color if first != second else "#64748B",
-                                line_width=2, line_dash="solid")
+                                line_width=2, line_dash="dot")
             by_hour = by_date[date]
             if by_hour[field].notna().any():
                 chart.add_scatter(x=by_hour.index, y=by_hour[field], name=f"{date:%m-%d}",
@@ -137,7 +168,7 @@ def render_history():
                                        "tickvals": list(range(0, 24, 3)), "ticktext": [f"{h:02d}:00" for h in range(0, 24, 3)]},
                                 yaxis={"title": "이용 건수", "range": shared_scale, "tickformat": "d"},
                                 legend=TOP_LEGEND)
-            area.plotly_chart(chart, key=f"live_history_comparison_{field}")
+            plot_chart(chart, area=area, key=f"live_history_comparison_{field}")
         else:
             area.info(f"선택한 두 날짜의 {label} 실적을 확인하지 못했습니다.")
     st.subheader("최근 7일 운영 기록")

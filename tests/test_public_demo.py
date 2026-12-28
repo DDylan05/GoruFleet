@@ -1,5 +1,6 @@
 """Exercise the deployed entrypoint with external services and model loading blocked."""
 from contextlib import ExitStack
+import json
 from datetime import date
 from pathlib import Path
 import socket
@@ -60,8 +61,15 @@ class PublicSnapshotTest(unittest.TestCase):
                 len([node for node in app.sidebar if node.type == "page_link"]), 7
             )
             self.assertTrue(any("공개 데모" in node.value for node in app.sidebar.caption))
-            self.assertGreater(len(app.get("plotly_chart")), 2)
+            charts = {node.proto.id.split("-")[-1]: node.proto for node in app.get("plotly_chart")}
+            self.assertTrue({"live_demand_rent", "live_demand_return", "live_weather"} <= charts.keys())
+            self.assertEqual({row["name"] for row in json.loads(charts["live_weather"].spec)["data"]}, {"실측 기온", "실측 강수량"})
+            self.assertTrue(all("적정 재고" in row["hovertemplate"] for row in json.loads(charts["live_dashboard_map_0"].spec)["data"]))
+            self.assertFalse(json.loads(charts["live_demand_rent"].config)["displayModeBar"])
+            app.selectbox(key="live_dashboard_basis_day").set_value(date(2026, 12, 27)).run()
+            check()
             page("live_details")
+            self.assertEqual(app.selectbox(key="live_details_basis_day").value, date(2026, 12, 27))
             selector = app.selectbox(key="live_detail_station")
             selector.select_index(1).run()
             check()
@@ -85,7 +93,14 @@ class PublicSnapshotTest(unittest.TestCase):
             self.assertTrue(app.get("download_button"))
             page("ai_report")
             self.assertTrue(app.get("image"))
+            self.assertTrue(app.button(key="generate_live_report").disabled)
+            self.assertEqual(app.selectbox(key="ai_report_rolling_reference_hour").value, 15)
+            app.button(key="open_operations_assistant_live_report").click().run()
+            check()
+            self.assertTrue(any(button.label == "닫기" for button in app.button))
+            self.assertFalse(any(button.label == "최소화" for button in app.button))
+            app.button(key="assistant_close").click().run()
             page("settings")
             self.assertTrue(any("수요 예측 모델 성능" == e.label for e in app.expander))
-            self.assertTrue(all(b.disabled for b in app.button))
+            self.assertTrue(all(b.disabled for b in app.button if not (b.key or "").startswith("open_operations_assistant")))
             self.assertEqual(calls, [])

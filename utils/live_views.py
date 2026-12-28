@@ -15,9 +15,10 @@ from utils.public_snapshot import public_mode
 
 from utils.kakao_station_map import render_kakao_station_map
 from utils.kma_weather import WeatherError, fetch_aws_hour, load_kma_api_key
-from utils.live_analysis import LIVE_ANALYSIS_SCHEMA_VERSION, LiveAnalysisStore, OperationsDatabaseMismatch, STOCK_DELAY
+from utils.live_analysis import LIVE_ANALYSIS_SCHEMA_VERSION, LiveAnalysisStore, LiveAnalysisView, OperationsDatabaseMismatch, STOCK_DELAY, load_live_analysis
 from utils.live_data_probe import KST
 from utils.live_display_history import read_day_records
+from utils.live_refresh import report_publications
 from utils.live_operations import check_operations_database, load_neon_database_url
 from utils.operations_assistant import render_operations_assistant
 from utils.page_header import render_page_title
@@ -25,6 +26,78 @@ from utils.promotion_map import get_kakao_map_js_key
 from utils.weather_prediction_inputs import read_stored_forecasts, select_forecasts
 
 STAGE_STATE = "live_policy_stage"
+LATEST_LABEL = "최신"
+LATEST_HOUR = -1
+
+
+def plot_chart(figure, *, area=st, **kwargs):
+    return area.plotly_chart(figure, config={"displayModeBar": False}, **kwargs)
+
+
+def analysis_records(latest):
+    if latest is None or latest.reference_at is None:
+        return {}, None
+    key = (latest.day.date(), latest.reference_at.hour)
+    records = {} if public_mode() else report_publications(latest.publication, key[0])
+    return {**records, key: None}, key
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def archived_analysis(publication):
+    return load_live_analysis(publication.cutoff, publication=publication)
+
+
+def analysis_for(records, key, latest):
+    publication = records[key]
+    if publication is None:
+        return latest
+    analysis = archived_analysis(publication)
+    observed_key = (analysis.day.date(), analysis.reference_at.hour) if analysis.reference_at is not None else None
+    if analysis.issue or observed_key != key:
+        raise ValueError("선택한 분석 기준 시각을 확인할 수 없습니다.")
+    return analysis
+
+
+def select_operating_basis(date_area, hour_area, view, page_key):
+    records, latest_key = analysis_records(view.analysis)
+    if latest_key is None:
+        return view
+    days = sorted({day for day, _ in records}, reverse=True)
+    saved_day, saved_hour = st.session_state.get("operating_basis", (None, None))
+    st.session_state[f"{page_key}_basis_day"] = saved_day if saved_day in days else LATEST_LABEL
+    selected_date = date_area.selectbox(
+        "운영 기준일", [LATEST_LABEL, *days], index=None,
+        format_func=lambda day: f"{latest_key[0]} · {LATEST_LABEL}" if day == LATEST_LABEL else str(day),
+        key=f"{page_key}_basis_day", on_change=_save_basis_day, args=(page_key,),
+    )
+    day = latest_key[0] if selected_date == LATEST_LABEL else selected_date
+    hours = sorted([hour for date, hour in records if date == day], reverse=True)
+    hour_options = [LATEST_HOUR, *[h for h in hours if h != latest_key[1]]] if selected_date == LATEST_LABEL else hours
+    st.session_state[f"{page_key}_basis_hour"] = saved_hour if saved_hour in hour_options else hour_options[0]
+    selected_hour = hour_area.selectbox(
+        "분석 기준 시간대", hour_options,
+        index=None,
+        format_func=lambda hour: f"{latest_key[1]:02d}:00 · {LATEST_LABEL}" if hour == LATEST_HOUR else f"{hour:02d}:00",
+        key=f"{page_key}_basis_hour", on_change=_save_basis_hour, args=(page_key,),
+    )
+    key = (day, latest_key[1] if selected_hour == LATEST_HOUR else selected_hour)
+    if key == latest_key:
+        return view
+    try:
+        return LiveAnalysisView(analysis_for(records, key, view.analysis), view.last_attempt, None)
+    except (ValueError, OSError, KeyError):
+        return LiveAnalysisView(None, view.last_attempt, "선택한 분석 기록을 읽을 수 없습니다.")
+
+
+def _save_basis_day(page_key):
+    st.session_state["operating_basis"] = (st.session_state[f"{page_key}_basis_day"], None)
+    st.session_state.pop(f"{page_key}_basis_hour", None)
+
+
+def _save_basis_hour(page_key):
+    st.session_state["operating_basis"] = (
+        st.session_state[f"{page_key}_basis_day"], st.session_state[f"{page_key}_basis_hour"]
+    )
 
 
 @st.cache_resource(show_spinner=False)
@@ -210,7 +283,7 @@ def render_status_cards(analysis):
                              "재고 부족으로 충족하지 못할 것으로 예상되는 기준 시각 이후의 대여 수요입니다.")
 
 
-def render_live_header(title: str, assistant_page: str, *, compact: bool = False, subtitle=None):
+def render_live_header(title: str, assistant_page: str, *, compact: bool = False, subtitle=None, select_basis=False):
     now = datetime.now(KST)
     with st.container(key="live_dashboard_header" if compact else None):
         if compact:
@@ -222,7 +295,7 @@ def render_live_header(title: str, assistant_page: str, *, compact: bool = False
                 </style>""", unsafe_allow_html=True,
             )
             title_col, *clocks, refresh_col = st.columns(
-                [3.6, 0.95, 1.15, 1.1, 1.25], gap="small", vertical_alignment="center",
+                [3.25, 1.15, 1.1, 1.05, 1, 1.28], gap="small", vertical_alignment="center",
             )
             refresh_area = refresh_col.container(horizontal=True, horizontal_alignment="right")
         else:
@@ -235,15 +308,23 @@ def render_live_header(title: str, assistant_page: str, *, compact: bool = False
         refresh = refresh_area.button("최신 분석 갱신", key="refresh_live_analysis", disabled=public_mode(),
                                       help="Neon에 저장된 재고·실적과 예측 파일을 다시 읽습니다. 재고 API 수집은 별도 작업입니다.")
         view = get_live_store().get(now, force=refresh)
+        latest = view.analysis
+        if select_basis and latest is not None:
+            if not compact:
+                clocks = st.columns(4)
+            view = select_operating_basis(clocks[0], clocks[1], view, assistant_page)
         analysis = view.analysis
+        st.session_state[f"{assistant_page}_historical"] = analysis is not None and analysis is not latest
         reference = ("미확인" if analysis is None or analysis.reference_at is None
                      else f"{analysis.reference_at:%H}:00–{analysis.reference_at:%H}:59")
         if compact or analysis is not None:
             if not compact:
-                clocks = st.columns(3)
-            clocks[0].metric("운영 기준일", "미확인" if analysis is None else analysis.day.strftime("%Y-%m-%d"))
-            clocks[1].metric("분석 기준 시간대", reference)
+                clocks = st.columns(4) if not select_basis else clocks
+            if not select_basis or latest is None:
+                clocks[0].metric("운영 기준일", "미확인" if analysis is None else analysis.day.strftime("%Y-%m-%d"))
+                clocks[1].metric("분석 기준 시간대", reference)
             clocks[2].metric("재고 수집 시각", format_time(None if analysis is None else analysis.observed_at))
+            clocks[3].metric("현재 시각(KST)", now.strftime("%H:%M:%S"))
 
 
     if analysis is None:
@@ -252,7 +333,7 @@ def render_live_header(title: str, assistant_page: str, *, compact: bool = False
         if view.message:
             status = "마지막 정상 분석을 표시합니다." if analysis.issue is None else "확인된 데이터만 표시합니다."
             st.warning(f"갱신 지연 · {view.message} {status}")
-        elif not public_mode() and pd.notna(analysis.observed_at) and now - analysis.observed_at > STOCK_DELAY:
+        elif analysis is latest and not public_mode() and pd.notna(analysis.observed_at) and now - analysis.observed_at > STOCK_DELAY:
             st.warning(f"재고 갱신 지연 · 최근 재고 관측 이후 {int(STOCK_DELAY.total_seconds() / 60)}분을 넘었습니다.")
         for note in analysis.notes:
             if "실패" in note or "못했습니다" in note:
@@ -340,18 +421,20 @@ def format_day_chart(figure, day):
     return figure
 
 
-def usage_figure(usage, baseline, day):
+def usage_figure(usage, baseline, day, *, kind=None):
     figure = go.Figure()
     for name, actual, forecast, color, light in (("대여", "rent", "대여예측건수", "#245D9B", "#9ABFE3"),
                                                  ("반납", "return", "반납예측건수", "#127660", "#8AD2BD")):
+        if kind is not None and name != kind:
+            continue
         if usage[actual].notna().any():
             figure.add_bar(x=usage["시각"], y=usage[actual], name=f"실제 {name}", marker_color=light)
-        for source, label, dash in ((baseline, "기준", "solid"), (usage, "갱신", "dash")):
+        for source, label, dash in ((baseline, "일일 기준", "solid"), (usage, "갱신", "dash")):
             if source[forecast].notna().any():
                 figure.add_scatter(x=source["시각"], y=source[forecast], name=f"{label} 예측 {name}",
                                    mode="lines+markers", connectgaps=False, line=dict(color=color, dash=dash))
-    figure.update_yaxes(title_text="이용 건수", rangemode="tozero")
-    return format_day_chart(figure, day)
+    figure.update_yaxes(title_text=f"{kind or '이용'} 건수", rangemode="tozero")
+    return format_day_chart(figure, day).update_layout(height=300, margin=dict(t=52, b=28, l=5, r=8))
 
 
 def weather_figure(observed_weather, forecast_weather, day):
@@ -392,14 +475,6 @@ def render_imbalance_map(rows, *, key, selected_station_id=None, hovered_station
     if map_data.empty:
         st.info("지도에 표시할 전망과 정류소 좌표가 없습니다.")
         return None
-    if public_mode():
-        from utils.offline_map import coordinate_map
-        points = map_data.rename(columns={"대여소_ID":"id","대여소명":"name"})
-        return coordinate_map(points, key, status="운영상태", selected=selected_station_id or hovered_station_id)
-    js_key = get_kakao_map_js_key()
-    if not js_key:
-        st.info("카카오 지도를 표시하려면 .streamlit/secrets.toml의 KAKAO_MAP_JAVASCRIPT_KEY를 확인해 주세요.")
-        return None
     markers = [
         {"id": str(row["대여소_ID"]), "name": station_display_name(row["대여소_ID"], row["대여소명"]), "lat": float(row["위도"]), "lng": float(row["경도"]),
          "status": row.get("운영상태", "범위 산출 불가"),
@@ -409,6 +484,10 @@ def render_imbalance_map(rows, *, key, selected_station_id=None, hovered_station
              ("shortage", "부족량"), ("surplus", "초과량"))}}
         for row in map_data.to_dict("records")
     ]
+    js_key = None if public_mode() else get_kakao_map_js_key()
+    if not js_key:
+        from utils.offline_map import station_map
+        return station_map(markers, key, selected=selected_station_id or hovered_station_id)
     return render_kakao_station_map(marker_data=markers, js_key=js_key, key=key,
                                     selected_station_id=selected_station_id, hovered_station_id=hovered_station_id,
                                     selection_revision=selection_revision)

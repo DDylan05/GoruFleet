@@ -19,15 +19,18 @@ def route_bounds(visits, routes):
     return [float(low["위도"]), float(low["경도"]), float(high["위도"]), float(high["경도"])]
 
 
-def render_vehicle_selection(analysis, response, vehicle, basis):
+def render_vehicle_selection(analysis, response, vehicle, basis, *, historical=False):
     source = response.get("relocation_input")
     if source is None:
         st.info("현재 분석의 정류소별 재배치 입력이 없습니다.")
         return
-    if st.session_state.get("live_draft_basis") != basis:
+    if historical:
+        draft = build_default_vehicle_selections(response["relocation"])
+    elif st.session_state.get("live_draft_basis") != basis:
         st.session_state["live_draft_basis"] = basis
         st.session_state["live_assignment_draft"] = build_default_vehicle_selections(response["relocation"])
-    draft = st.session_state["live_assignment_draft"]
+    if not historical:
+        draft = st.session_state["live_assignment_draft"]
     table = build_station_selection_table(response["relocation_supply"], response["relocation_demand"], draft, vehicle)
     if table.empty:
         st.info("담당 차량을 지정할 공급·수요 정류소가 없습니다.")
@@ -37,7 +40,7 @@ def render_vehicle_selection(analysis, response, vehicle, basis):
     st.markdown(f"**차량 {vehicle} 담당 정류소**")
     revision = st.session_state.get("live_assignment_revision", 0)
     edited = st.data_editor(
-        table, hide_index=True, height=390, disabled=["구분", "정류소명", "수량"],
+        table, hide_index=True, height=390, disabled=True if historical else ["구분", "정류소명", "수량"],
         key=f"live_vehicle_editor_{hash(basis)}_{revision}_{vehicle}",
         column_config={"선정": st.column_config.CheckboxColumn("선정", help="선정하면 해당 차량으로 배정됩니다."),
                        "수량": st.column_config.NumberColumn("가능/필요량(대)", format="%d")},
@@ -53,8 +56,8 @@ def render_vehicle_selection(analysis, response, vehicle, basis):
         assignments[kind] = {station: owner for owner, selection in draft.items() for station in selection[key]}
     st.caption(f"공급 {len(draft[vehicle]['supply_ids'])}곳 · 수요 {len(draft[vehicle]['demand_ids'])}곳")
     apply, reset = st.columns(2)
-    recalculate = apply.button("작업 배치 반영 및 경로 갱신", type="primary", key="live_apply_assignments")
-    restore = reset.button("자동 배정 복원", key="live_restore_assignments")
+    recalculate = apply.button("작업 배치 반영 및 경로 갱신", type="primary", key="live_apply_assignments", disabled=historical)
+    restore = reset.button("자동 배정 복원", key="live_restore_assignments", disabled=historical)
     if recalculate or restore:
         st.session_state["live_assignment_revision"] = revision + 1
         st.session_state["live_route_update"] = basis
@@ -73,10 +76,11 @@ def render_vehicle_selection(analysis, response, vehicle, basis):
 @st.fragment(run_every=REFRESH_SECONDS)
 def render_relocation():
     stage = live_stage()
-    analysis = render_live_header("직접 재배치 계획", "live_relocation", compact=True,
+    analysis = render_live_header("직접 재배치 계획", "live_relocation", compact=True, select_basis=True,
                                   subtitle=f"적용 시나리오: {stage}단계")
     if analysis is None:
         return
+    historical = st.session_state["live_relocation_historical"]
     response = analysis.responses.get(stage)
     if response is None:
         st.info("공통 기준 시간대에 직접 재배치를 계산할 수 있는 데이터가 없습니다.")
@@ -85,7 +89,7 @@ def render_relocation():
     totals = plan_totals(response)
     basis = (analysis.observed_at, analysis.forecast_file_at, stage, tuple(totals.values()))
     manual = st.session_state.get("live_manual_relocation")
-    if manual is not None and manual[0] == basis:
+    if not historical and manual is not None and manual[0] == basis:
         plan, demand = manual[-2:]
         totals["직접 재배치 이동"] = int(plan["이동수량"].sum())
         totals["재배치 후 부족량"] = int(demand["잔여부족량"].sum())
@@ -105,7 +109,7 @@ def render_relocation():
     jobs = plan.loc[plan["차량번호"].eq(vehicle)]
     left, right = st.columns([1, 1.05], gap="large")
     if not plan.empty:
-        visits = attach_station_coordinates(build_vehicle_visit_plan(plan))
+        visits = attach_station_coordinates(build_vehicle_visit_plan(plan), stations=analysis.stations)
         stops = visits.loc[visits["차량번호"].eq(vehicle)]
     with right:
         st.markdown("### 작업 배치 조정")
@@ -122,15 +126,15 @@ def render_relocation():
                 visits_display = {"방문순서": "방문 순서", "방문유형": "작업 유형", "정류소명": "정류소", "작업수량": "작업 대수"}
                 st.dataframe(stops[list(visits_display)].rename(columns=visits_display), hide_index=True, height=240)
         with selection:
-            render_vehicle_selection(analysis, response, vehicle, basis)
+            render_vehicle_selection(analysis, response, vehicle, basis, historical=historical)
     refresh = st.session_state.pop("live_route_update", None) == basis
     if plan.empty:
         return
     route_columns = ["차량번호", "공급정류소_ID", "수요정류소_ID", "이동수량"]
     key = (*basis, tuple(plan[route_columns].itertuples(index=False, name=None)))
     with left:
-        request = st.button("카카오 도로 경로 조회", key="live_route_request", disabled=public_mode())
-        if not public_mode() and (request or refresh):
+        request = st.button("카카오 도로 경로 조회", key="live_route_request", disabled=public_mode() or historical)
+        if not (public_mode() or historical) and (request or refresh):
             st.session_state["live_vehicle_routes"] = (key, *build_vehicle_routes(visits))
         stored = st.session_state.get("live_vehicle_routes")
         routes, errors = stored[1:] if stored is not None and stored[0] == key else ({}, {})
@@ -148,14 +152,18 @@ def render_relocation():
                 route = {"route_points": stops[["위도", "경도"]], "distance_m": None, "marker_only": True}
             if route["distance_m"] is not None:
                 st.caption(f"도로 경로 {route['distance_m'] / 1000:,.1f}km · {route['duration_sec'] / 60:,.0f}분")
-            if public_mode():
-                from utils.offline_map import coordinate_map
-                points = stops.rename(columns={"정류소_ID":"id","정류소명":"name"})
-                st.caption("차량 방문 순서 · 정류소 간 직선 연결")
-                coordinate_map(points, f"visits_{vehicle}", paths=[points], status="방문유형")
-            elif js_key:
+            if js_key:
                 html = create_kakao_map_html(route, stops, js_key, common_bounds=common_bounds)
                 components.html(html, height=460, scrolling=False)
+            else:
+                from utils.offline_map import coordinate_map
+                points = stops.rename(columns={"정류소_ID": "id", "정류소명": "name"})
+                if route["distance_m"] is None:
+                    st.caption("차량 방문 순서 · 정류소 간 직선 연결")
+                coordinate_map(points, f"visits_{vehicle}", paths=[route["route_points"]], status="방문유형",
+                               height=460, bounds=common_bounds, hover_fields=("방문순서", "작업수량"),
+                               hover_template="%{customdata[2]}번 · %{customdata[0]} %{customdata[1]}<br>"
+                                              "작업 %{customdata[3]}대<extra>%{fullData.name}</extra>")
     st.divider()
     st.subheader("배차 계획 확정 및 전달")
     download, send = st.columns(2)

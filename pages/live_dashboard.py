@@ -12,7 +12,7 @@ from utils.live_data_probe import KST
 from utils.kakao_station_map import render_priority_station_list
 from utils.live_views import (
     format_count, hourly_usage, load_current_aws_weather, render_imbalance_map,
-    operating_day_forecasts, operating_day_weather, render_live_header, station_display_name, station_label, usage_figure, weather_figure, render_status_cards, with_station_names,
+    operating_day_forecasts, plot_chart, render_live_header, station_display_name, station_label, usage_figure, weather_figure, render_status_cards, with_station_names,
 )
 from utils.operations_detail_charts import render_recent_usage_comparison
 
@@ -66,7 +66,7 @@ def show_selected_station(analysis, row):
     station = row["대여소_ID"]
     header, back = st.columns([1.3, 1], vertical_alignment="center")
     header.subheader("선택 정류소 상세")
-    back.button("← 목록으로 돌아가기", key="live_dashboard_back_to_priority", on_click=reset_station_panel)
+    back.container(horizontal=True, horizontal_alignment="right").button("← 목록으로 돌아가기", key="live_dashboard_back_to_priority", on_click=reset_station_panel)
     with st.container(border=True):
         st.markdown(f"**{station_label(station, {station: row['대여소명']})}**")
         st.caption(f"운영 상태 · {row['운영상태']}")
@@ -146,7 +146,7 @@ def show_station_panel(analysis, current):
 
 @st.fragment(run_every=REFRESH_SECONDS)
 def render_dashboard():
-    analysis = render_live_header("운영 대시보드", "live_dashboard", compact=True)
+    analysis = render_live_header("운영 대시보드", "live_dashboard", compact=True, select_basis=True)
     weather = observed_weather_for_chart(analysis)
     if analysis is None:
         st.subheader("정류소 현황 지도")
@@ -159,13 +159,13 @@ def render_dashboard():
         if not weather.empty:
             st.subheader("시간대별 기상 변화")
             day = pd.Timestamp(datetime.now(KST).date())
-            st.plotly_chart(weather_figure(weather, pd.DataFrame(), day), key="live_weather_only")
+            plot_chart(weather_figure(weather, pd.DataFrame(), day), key="live_weather_only")
         return
     current = with_station_names(analysis.reference_rows, analysis.stations)
     render_status_cards(analysis)
     show_station_panel(analysis, current)
     st.divider()
-    earlier, future, archive_weather, _ = operating_day_forecasts(analysis)
+    earlier, future, _, _ = operating_day_forecasts(analysis)
     baseline = baseline_for(analysis)
     if analysis.publication and analysis.publication.folder.name.startswith("stock-"):
         audit = analysis.publication.forecast_path
@@ -182,23 +182,11 @@ def render_dashboard():
     left, right = st.columns(2, gap="large")
     with left:
         st.subheader(CHART_TITLE)
-        st.plotly_chart(usage_figure(usage, standard, analysis.day), key="live_demand")
-        if baseline.empty:
-            st.caption("일일 기준 예측 기록 없음")
+        for kind, key in (("대여", "rent"), ("반납", "return")):
+            plot_chart(usage_figure(usage, standard, analysis.day, kind=kind), key=f"live_demand_{key}")
     with right:
         st.subheader("시간대별 기상 변화")
-        forecast = operating_day_weather(analysis, archive_weather)
-        st.plotly_chart(weather_figure(weather, forecast, analysis.day), key="live_weather")
-        if not weather.empty:
-            latest = weather.sort_values("observed_at").iloc[-1]
-            fields = [f"{name} {latest[name]:g}{unit}" for name, unit in (("풍속", " m/s"), ("습도", "%"))
-                      if pd.notna(latest.get(name))]
-            if fields:
-                st.caption(f"{latest['observed_at']:%H:%M} 실측 · " + " · ".join(fields))
-        if "강수확률" in forecast and analysis.reference_at is not None:
-            selected = forecast.loc[forecast["target_at"].eq(analysis.reference_at), "강수확률"].dropna()
-            if not selected.empty:
-                st.caption(f"{analysis.reference_at:%H:%M} 예보 · 강수확률 {selected.iloc[-1]:g}%")
+        plot_chart(weather_figure(weather, pd.DataFrame(), analysis.day), key="live_weather")
 
 
 render_dashboard()

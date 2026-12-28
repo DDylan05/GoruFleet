@@ -7,10 +7,10 @@ from utils.live_views import baseline_for, eligible_forecasts
 from utils.daily_forecast import paired_totals, recent_pairs
 from utils.daily_model_pipeline import DATA_DIR, STATION_PATH
 from utils.live_analysis import REFRESH_SECONDS
-from utils.live_display_history import day_bounds, day_stock
+from utils.live_display_history import day_bounds, day_stock, observed_station_status
 from utils.live_inventory import DEMAND
 from utils.live_views import (
-    TOP_LEGEND, render_status_cards, format_count, hourly_usage, operating_day_forecasts, render_imbalance_map, render_live_header, station_label, with_station_names,
+    TOP_LEGEND, plot_chart, render_status_cards, format_count, hourly_usage, operating_day_forecasts, render_imbalance_map, render_live_header, station_label, with_station_names,
 )
 from utils.operations_detail_charts import render_recent_usage_comparison, live_stock_figure, usage_comparison_figure
 from utils.operations_simulator import OUTPUT_DIR
@@ -50,15 +50,17 @@ def suspect_counts(day, hour):
 
 def status_figure(analysis, hour, observed, bounds, archived):
     actual = observed.assign(기준_시간대=observed["기준시각"].dt.hour).rename(columns={"정류소_ID": "대여소_ID"})
-    actual = actual.merge(bounds[["대여소_ID", "기준_시간대", "하한재고", "상한재고"]],
-                          on=["대여소_ID", "기준_시간대"], how="inner").dropna(subset=["하한재고", "상한재고"])
-    actual["운영상태"] = "적정"
-    actual.loc[actual["현재재고"].lt(actual["하한재고"]), "운영상태"] = "공급부족"
-    actual.loc[actual["현재재고"].gt(actual["상한재고"]), "운영상태"] = "공급과잉"
+    actual = actual.sort_values("기준시각").drop_duplicates(["대여소_ID", "기준_시간대"], keep="last")
+    fields = ["대여소_ID", "기준_시간대", "하한재고", "상한재고"]
+    keys = fields[:2]
+    expected = pd.concat([archived, analysis.projection], ignore_index=True).drop_duplicates(keys, keep="last")
+    # For any hour with a saved projection, use its bounds for both bars.
+    shared_bounds = pd.concat([bounds[fields], expected[fields]], ignore_index=True).drop_duplicates(keys, keep="last")
+    actual = observed_station_status(actual, shared_bounds)
     fig = go.Figure()
-    expected = pd.concat([archived, analysis.projection], ignore_index=True)
     for label, data, colors in (
-        ("관측", actual, ("#BE3838", "#B47719")), ("예상", expected, ("#F39898", "#F7CE80")),
+        ("실제", actual, ("#BE3838", "#30669B", "#C99B22")),
+        ("예측", expected, ("#F39898", "#91BAE3", "#F7CE80")),
     ):
         if data.empty:
             continue
@@ -66,15 +68,15 @@ def status_figure(analysis, hour, observed, bounds, archived):
         counts = pd.crosstab(valid["기준_시간대"], valid["운영상태"])
         if counts.empty:
             continue
-        for status, color in zip(("공급부족", "공급과잉"), colors, strict=True):
+        for status, color in zip(("공급부족", "적정", "공급과잉"), colors, strict=True):
             values = counts.get(status, pd.Series(0, index=counts.index)).reindex(range(24))
-            fig.add_bar(x=list(range(24)), y=values, name=f"{label} {status}", marker_color=color,
+            fig.add_bar(x=list(range(24)), y=values, name=f"{label} {status}", marker_color=color, offsetgroup=label,
                         hovertemplate="%{x:02d}시 %{y:d}개소<extra>%{fullData.name}</extra>")
     fig.update_xaxes(range=[-0.5, 23.5], tickvals=list(range(24)), ticktext=[f"{h:02d}:00" for h in range(24)])
     fig.update_yaxes(tickformat="d")
     if hour is not None:
         fig.add_vrect(x0=hour - .5, x1=hour + .5, fillcolor="#0F766E", opacity=.14, line_width=0)
-    fig.update_layout(barmode="group", height=560, xaxis_title="시간대", yaxis_title="정류소 수(개소)",
+    fig.update_layout(barmode="stack", height=560, xaxis_title="시간대", yaxis_title="정류소 수(개소)",
                       hovermode="x unified", legend=TOP_LEGEND)
     return fig
 
@@ -87,15 +89,15 @@ def render_overview(analysis, current, hour, suspects, prediction, observed, bou
     left, right = st.columns(2)
     with left:
         if hour is not None:
-            st.plotly_chart(usage_comparison_figure(usage.rename_axis("기준_시간대").reset_index(), hour, live=True), key="live_overall_usage")
+            plot_chart(usage_comparison_figure(usage.rename_axis("기준_시간대").reset_index(), hour, live=True), key="live_overall_usage")
         else:
             st.info("운영 기준 시각과 이용량을 확인하면 비교 그래프를 표시합니다.")
     with right:
-        st.markdown("**시간대별 예상 운영 상태**")
+        st.markdown("**시간대별 실제·예측 정류소 운영 상태 비교**")
         figure = status_figure(analysis, hour, observed, bounds, archived)
         if not figure.data:
             st.info("적정 재고 범위가 확인된 관측 또는 전망이 없습니다.")
-        st.plotly_chart(figure, key="live_overall_status")
+        plot_chart(figure, key="live_overall_status")
     st.markdown("**시간대별 이용량 요약**")
     st.dataframe(usage[["시각", *USAGE_COLUMNS.values()]].assign(시각=usage["시각"].dt.strftime("%y-%m-%d %H:%M")),
                  hide_index=True, column_config=count_columns(usage))
@@ -190,15 +192,18 @@ def render_station_detail(analysis, current, hour, suspects, pool, labels, lates
     past = archived.loc[archived["대여소_ID"].eq(station)] if not archived.empty else rows.iloc[:0]
     evidence = pd.concat([past, rows]).set_index("기준_시간대").combine_first(station_bounds).reindex(range(24))
     observed = observed.loc[observed["정류소_ID"].eq(station)].sort_values("기준시각")
-    figure = live_stock_figure(analysis.day, hour, observed, rows, evidence)
-    st.plotly_chart(figure, key="live_station_stock")
-    st.markdown("##### 최근 3시간 이용량 비교")
-    pairs = recent_pairs(analysis, eligible, station=station)
+    figure = live_stock_figure(analysis.day, hour, observed, pd.concat([past, rows], ignore_index=True), evidence)
+    plot_chart(figure, key="live_station_stock")
+    recent_title, window = st.columns([4.4, 1.6], vertical_alignment="center")
+    recent_title.markdown("##### 최근 이용량 비교")
+    recent_hours = window.selectbox("최근 이용량 비교 시간", [2, 3], index=1,
+                                    format_func=lambda hours: f"최근 {hours}시간", key="live_recent_window")
+    pairs = recent_pairs(analysis, eligible, hours=recent_hours, station=station)
     render_recent_usage_comparison(*paired_totals(pairs), integer_counts=True)
     st.markdown("##### 시간대별 실제 이용량과 모델 예측량 비교")
     if hour is not None:
         chart_data = usage.rename(columns=USAGE_COLUMNS).rename_axis("기준_시간대").reset_index()
-        st.plotly_chart(usage_comparison_figure(chart_data, hour, live=True), key="live_station_usage")
+        plot_chart(usage_comparison_figure(chart_data, hour, live=True), key="live_station_usage")
     with st.expander("재고 범위 산출 근거 확인"):
         evidence["점검의심이용건수"] = pd.NA
         if hour is not None and suspects is not None:
@@ -211,7 +216,7 @@ def render_station_detail(analysis, current, hour, suspects, pool, labels, lates
 
 @st.fragment(run_every=REFRESH_SECONDS)
 def render_details():
-    analysis = render_live_header("운영 상세 현황", "live_details", compact=True)
+    analysis = render_live_header("운영 상세 현황", "live_details", compact=True, select_basis=True)
     if analysis is None:
         return
     current = with_station_names(analysis.reference_rows, analysis.stations)

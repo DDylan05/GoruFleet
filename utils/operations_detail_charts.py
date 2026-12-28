@@ -169,7 +169,8 @@ def live_stock_figure(day, hour, observations, projected, evidence):
                            marker_size=7, cliponaxis=False,
                            hovertemplate="%{x|%m-%d %H:%M}<br>예상 종료 재고 %{y:,.0f}대<extra></extra>")
     if not observations.empty:
-        actual = observations.set_index(observations["기준시각"].dt.hour).reindex(range(24))
+        actual = observations.sort_values("기준시각").assign(hour=observations["기준시각"].dt.hour)
+        actual = actual.drop_duplicates("hour", keep="last").set_index("hour").reindex(range(24))
         times = actual["기준시각"].fillna(pd.Series(hours))
         figure.add_scatter(x=times, y=actual["현재재고"], name="실제 관측 재고", connectgaps=False,
                            mode="lines+markers", line=dict(color="#269B83", width=3), marker_size=8, cliponaxis=False,

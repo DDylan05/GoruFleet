@@ -24,10 +24,8 @@ except ImportError:
 
 from utils.operations_assistant import render_operations_assistant
 from utils.live_data_probe import KST
-from utils.live_analysis import load_live_analysis
-from utils.live_refresh import report_publications
 from utils.daily_forecast import baseline_for, eligible_forecasts, recent_pairs
-from utils.live_views import format_time, get_live_store, live_ai_context, live_stage
+from utils.live_views import analysis_for, analysis_records, format_time, get_live_store, live_ai_context, live_stage
 from utils.ai_text_sanitizer import sanitize_ai_text
 from utils.page_header import render_page_title
 from utils.relocation_settings import load_relocation_settings
@@ -1725,16 +1723,6 @@ def build_relocation_summary(relocation_result: dict) -> tuple[pd.DataFrame, dic
 # ==========================================
 
 render_page_title("AI 운영 진단 보고서")
-if public_mode():
-    st.subheader("저장된 AI 운영 진단 보고서 예시")
-    st.caption("GoruFleet 1.0에서 실제 생성한 보고서의 보관 화면입니다. 기준 시간대는 09시이며 현재 공개 분석과 별개입니다.")
-    st.image(str(Path(__file__).resolve().parents[1]/"assets/ai_report.png"))
-    st.stop()
-
-
-@st.cache_data(ttl=300, show_spinner=False)
-def archived_report_input(publication):
-    return load_live_analysis(publication.cutoff, publication=publication)
 
 
 def render_live_report():
@@ -1745,9 +1733,7 @@ def render_live_report():
         render_operations_assistant("live_report", context=live_ai_context(latest, view.message))
         st.info("진단 보고서에 사용할 운영 분석이 없습니다.")
         return
-    records = report_publications(latest.publication, now.date())
-    current_key = (latest.day.date(), latest.reference_at.hour)
-    records[current_key] = latest.publication
+    records, current_key = analysis_records(latest)
     options = sorted({day for day, _ in records}, reverse=True)
     first, second, third, fourth = st.columns([1.4, 1, 1.1, 1.1])
     day = first.selectbox("기준 날짜", options, key="ai_report_date_select")
@@ -1760,7 +1746,7 @@ def render_live_report():
                               key="ai_report_rolling_recent_window")
     historical = (day, hour) != current_key
     try:
-        analysis = archived_report_input(records[day, hour]) if historical else latest
+        analysis = analysis_for(records, (day, hour), latest)
     except (OSError, ValueError, KeyError):
         st.warning("선택한 분석 기록을 읽을 수 없습니다.")
         return
@@ -1786,11 +1772,11 @@ def render_live_report():
     author = st.text_area(
         "이번 보고서에서 강조할 내용이나 중점적으로 확인할 사항을 입력하세요.",
         placeholder="예: 18시 이후 공급 부족 위험이 높은 정류소를 중심으로 보고서를 작성하고, 최근 실적과 예측 차이를 함께 확인해 주세요.",
-        height=120, key="ai_report_author_request",
+        height=120, key="ai_report_author_request", disabled=public_mode(),
     )
     report_key = (scope["수집 실행 ID"], analysis.observed_at, analysis.usage_at, analysis.forecast_file_at,
                   stage, window, author.strip(), view.message)
-    if st.button("AI 운영 진단 보고서 생성", key="generate_live_report", type="primary", width="stretch"):
+    if st.button("AI 운영 진단 보고서 생성", key="generate_live_report", type="primary", width="stretch", disabled=public_mode()):
         user = {"운영 데이터": scope, "작성자 요청": author.strip()}
         instructions = (
             "선택한 강서구 운영 기준일·시각·단계를 명시하고 최근 완료 시간대의 예측과 실적 차이를 분석하세요. 다음 섹션을 사용하세요. "
@@ -1813,6 +1799,11 @@ def render_live_report():
                 st.warning("AI 모델에서 답변을 받지 못했습니다.")
         except Exception:
             st.error("AI 보고서를 생성하지 못했습니다. NVIDIA 연결과 인증 설정을 확인해 주세요.")
+    if public_mode():
+        with st.expander("저장된 AI 운영 진단 보고서 예시", expanded=True):
+            st.caption("GoruFleet 1.0에서 실제 생성한 09시 기준 보고서입니다.")
+            st.image(str(Path(__file__).resolve().parents[1] / "assets" / "ai_report.png"))
+        return
     saved = st.session_state.get("live_report_result")
     if saved and saved[0] == report_key:
         report = normalize_report_markdown(saved[1])

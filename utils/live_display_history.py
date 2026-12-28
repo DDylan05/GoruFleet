@@ -127,3 +127,14 @@ def day_stock(analysis):
     local_cutoff = pd.Timestamp(cutoff).tz_convert(KST).tz_localize(None)
     return history.loc[history["기준시각"].dt.normalize().eq(analysis.day)
                        & history["기준시각"].le(local_cutoff) & history["현재재고"].notna()]
+
+
+def observed_station_status(stock, bounds):
+    """Classify observed bikes only where both bounds are available."""
+    valid = stock.merge(bounds, on=KEYS, how="inner", validate="one_to_one").dropna(
+        subset=["현재재고", "하한재고", "상한재고"]
+    )
+    valid["운영상태"] = "적정"
+    valid.loc[valid["현재재고"].lt(valid["하한재고"]), "운영상태"] = "공급부족"
+    valid.loc[valid["현재재고"].gt(valid["상한재고"]), "운영상태"] = "공급과잉"
+    return valid

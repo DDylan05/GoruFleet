@@ -466,6 +466,7 @@ def _serialize_context(context: Any) -> str:
 
 def _build_messages(page_key: str, page_context: str) -> list[dict[str, str]]:
     page = PAGE_GUIDE.get(page_key, PAGE_GUIDE["dashboard"])
+    read_only = public_mode()
     page_specific_rules = """
 [AI 운영 분석 화면의 추가 규칙]
 - 현재 시점 수치는 실적 기반 기준 시점 분석의 '현재 운영 상태'를 기준으로 답한다.
@@ -665,6 +666,7 @@ def _queue_user_question(input_key: str) -> None:
 
 def _render_assistant_panel(page_key: str, page_context: str) -> None:
     page = PAGE_GUIDE.get(page_key, PAGE_GUIDE["dashboard"])
+    read_only = public_mode()
     history = st.session_state.setdefault(HISTORY_KEY, [])
 
     st.markdown(
@@ -743,7 +745,6 @@ def _render_assistant_panel(page_key: str, page_context: str) -> None:
     with st.container(horizontal=True, vertical_alignment="center"):
         st.markdown("**AI 운영 도우미**")
         st.button("기록 지우기", key="operations_assistant_clear_history", on_click=_request_clear_history)
-        st.button("최소화", key="assistant_minimize", on_click=_hide_assistant)
         st.button("닫기", key="assistant_close", on_click=_hide_assistant, args=(True,))
 
     # 삭제 확인 팝업: Streamlit은 대화창 안에 대화창을 또 열 수 없어 가운데 오버레이로 표시한다.
@@ -790,7 +791,7 @@ def _render_assistant_panel(page_key: str, page_context: str) -> None:
                     with column:
                         if st.button(
                             prompts[prompt_index],
-                            key=f"ops_assistant_prompt_{page_key}_{prompt_index}",
+                            key=f"ops_assistant_prompt_{page_key}_{prompt_index}", disabled=read_only,
                             use_container_width=True,
                         ):
                             selected_prompt = prompts[prompt_index]
@@ -799,7 +800,7 @@ def _render_assistant_panel(page_key: str, page_context: str) -> None:
         with st.form("operations_assistant_form", clear_on_submit=True):
             st.text_area(
                 "질문",
-                key=question_input_key,
+                key=question_input_key, disabled=read_only,
                 placeholder="예: 공급 부족 정류소는 어떤 기준으로 정해지나요?",
                 label_visibility="collapsed",
                 height=80,
@@ -808,18 +809,20 @@ def _render_assistant_panel(page_key: str, page_context: str) -> None:
                 "질문 보내기",
                 type="primary",
                 use_container_width=True,
-                on_click=_queue_user_question,
+                on_click=_queue_user_question, disabled=read_only,
                 args=(question_input_key,),
             )
 
     # 직접 입력과 추천 질문 모두 답변은 대화 스크롤 영역 안에 추가한다.
     pending_question = st.session_state.pop(PENDING_QUESTION_KEY, None)
     question_to_ask = selected_prompt or pending_question
-    if question_to_ask:
+    if question_to_ask and not read_only:
         with response_slot.container():
             _ask_question(str(question_to_ask), page_key, page_context)
 
-    if OpenAI is None or not _get_config("NVIDIA_API_KEY"):
+    if read_only:
+        st.caption("공개 데모에서는 AI 답변을 생성할 수 없습니다.")
+    elif OpenAI is None or not _get_config("NVIDIA_API_KEY"):
         st.caption("AI 답변을 생성하려면 openai 패키지와 NVIDIA_API_KEY 설정을 확인해 주세요.")
 
 
@@ -837,8 +840,6 @@ def render_operations_assistant(page_key: str, context: Any = None) -> None:
         page_key: dashboard, operations, promotion, relocation, settings, ai_report 중 하나.
         context: 현재 페이지의 선택값이나 주요 지표를 전달할 때 사용한다.
     """
-    if public_mode():
-        return
     if page_key not in PAGE_GUIDE:
         raise ValueError(f"지원하지 않는 page_key입니다: {page_key}")
 

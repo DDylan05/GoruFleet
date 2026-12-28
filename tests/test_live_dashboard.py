@@ -1,6 +1,7 @@
 import unittest
 from io import BytesIO
 from datetime import datetime, timedelta
+from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -68,8 +69,8 @@ class LiveDashboardTests(unittest.TestCase):
             "직접 재배치 계획", "AI 운영 진단 보고서", "시스템 설정",
         ])
         metrics = {item.label: item.value for item in app.metric}
-        self.assertNotIn("현재 시각 (KST)", metrics)
-        self.assertEqual(metrics["분석 기준 시간대"], "09:00–09:59")
+        self.assertIn("현재 시각(KST)", metrics)
+        self.assertEqual(app.selectbox(key="live_dashboard_basis_hour").options[0], "09:00 · 최신")
         for label in ("공급 부족 정류소", "공급 과잉 정류소", "적정 정류소", "예상 미충족 대여 수요"):
             self.assertTrue(any(label in item.value for item in app.markdown))
         self.assertFalse(any("재고 미확인" in item.value or "강서 AWS" in item.value for item in app.caption))
@@ -91,8 +92,8 @@ class LiveDashboardTests(unittest.TestCase):
         self.assertFalse(app.exception)
         self.assertEqual([item.label for item in app.tabs], ["전체 운영 추이", "정류소별 운영 현황", "정류소별 상세 분석"])
         detail_metrics = {item.label: item.value for item in app.metric}
-        for label in ("운영 기준일", "분석 기준 시간대", "재고 수집 시각"):
-            self.assertEqual(detail_metrics[label], metrics[label])
+        self.assertEqual(detail_metrics["재고 수집 시각"], metrics["재고 수집 시각"])
+        self.assertEqual(app.selectbox(key="live_details_basis_day").options[0], f"{self.day} · 최신")
         self.assertIn("ST-1069", app.selectbox(key="live_detail_station").options)
         self.assertNotIn("ST-1069 · ST-1069", app.selectbox(key="live_detail_station").options)
         self.assertTrue(any(item.label == "재고 범위 산출 근거 확인" for item in app.get("expander")))
@@ -103,8 +104,9 @@ class LiveDashboardTests(unittest.TestCase):
         self.assertTrue(pd.notna(evidence.at[9, "적정 하한(대)"]))
         summary = next(item.value for item in app.dataframe if "시각" in item.value)
         self.assertEqual(summary.at[0, "시각"], f"{self.day:%y-%m-%d} 00:00")
-        self.assertFalse(any(item.label == "최근 이용량 비교 시간" for item in app.selectbox))
-        self.assertTrue(any("최근 3시간" in item.value for item in app.markdown))
+        self.assertEqual(app.selectbox(key="live_recent_window").options, ["최근 2시간", "최근 3시간"])
+        app.selectbox(key="live_recent_window").set_value(2).run()
+        self.assertFalse(app.exception)
         app.text_input(key="live_station_search").set_value("ST-A").run()
         table = next(item.value for item in app.dataframe if "정류소" in item.value.columns)
         self.assertEqual(table["정류소"].tolist(), ["ST-A A"])
@@ -141,12 +143,13 @@ class LiveDashboardTests(unittest.TestCase):
             app.switch_page("pages/live_history.py").run()
             app.selectbox(key="history_primary_day").select(self.day - timedelta(days=1)).run()
             self.assertFalse(app.exception)
-            self.assertEqual({item.label: item.value for item in app.metric}["실제 대여"], "3건")
+            self.assertIn("실제 대여량 차이", {item.label for item in app.metric})
+            self.assertTrue(any("조회일 3건" in item.value for item in app.caption))
             self.assertNotIn("재고 관측 시각", app.dataframe[0].value)
             historical.assert_called_once()
         app.switch_page("pages/live_dashboard.py").run()
         self.assertFalse(app.exception)
-        self.assertEqual({item.label: item.value for item in app.metric}["운영 기준일"], str(self.day))
+        self.assertEqual(app.selectbox(key="live_dashboard_basis_day").options[0], f"{self.day} · 최신")
         with patch("utils.operations_assistant._stream_nvidia") as llm:
             app.switch_page("pages/ai_report.py").run()
             self.assertFalse(app.exception)
@@ -156,6 +159,28 @@ class LiveDashboardTests(unittest.TestCase):
             app.button(key="generate_live_report")
             llm.assert_not_called()
         self.reader.assert_called_once()
+
+    def test_archived_hour_is_shared_and_cannot_apply_a_promotion(self):
+        app = AppTest.from_file(APP, default_timeout=15).run()
+        latest = live_analysis.load_live_analysis(datetime.now(KST))
+        past = replace(latest, reference_at=latest.reference_at - pd.Timedelta(hours=1),
+                       observed_at=latest.observed_at - pd.Timedelta(hours=1))
+        # A saved generation at 08:00 is selectable without loading its data during enumeration.
+        with patch("utils.live_views.report_publications", return_value={(self.day, 8): object()}), patch(
+            "utils.live_views.archived_analysis", return_value=past,
+        ):
+            app.run()
+            app.selectbox(key="live_dashboard_basis_hour").set_value(8).run()
+            self.assertFalse(app.exception)
+            app.switch_page("pages/live_details.py").run()
+            self.assertFalse(app.exception)
+            self.assertEqual(app.selectbox(key="live_details_basis_hour").value, 8)
+            app.switch_page("pages/live_promotion.py").run()
+            self.assertFalse(app.exception)
+            self.assertTrue(app.button(key="confirm_promotion").disabled)
+            app.selectbox(key="live_promotion_basis_hour").set_value(-1).run()
+            self.assertFalse(app.exception)
+            self.assertFalse(app.button(key="confirm_promotion").disabled)
 
     def test_station_labels_preserve_ids_and_parentheses(self):
         labels = {"ST-1062": "1150. 송정역 1번출구 (ST-1062)", "ST-B": "B (동문)"}
@@ -243,7 +268,7 @@ class LiveDashboardTests(unittest.TestCase):
         for page in ("live_dashboard", "live_details", "live_promotion", "live_relocation"):
             app.switch_page(f"pages/{page}.py").run()
             self.assertFalse(app.exception)
-            self.assertEqual({item.label: item.value for item in app.metric}["분석 기준 시간대"], "09:00–09:59")
+            self.assertEqual(app.selectbox(key=f"{page}_basis_hour").options[0], "09:00 · 최신")
         self.reader.assert_not_called()
 
     def test_legacy_cached_analysis_renders_and_can_refresh_coverage(self):
@@ -396,7 +421,7 @@ class DashboardChartTests(unittest.TestCase):
         weather = weather_figure(actual_weather, forecast_weather, day)
         traces = {trace.name: trace for trace in (*figure.data, *weather.data)}
         self.assertEqual(traces["실제 대여"].type, "bar")
-        self.assertEqual(traces["기준 예측 반납"].line.dash, "solid")
+        self.assertEqual(traces["일일 기준 예측 반납"].line.dash, "solid")
         self.assertEqual(traces["갱신 예측 반납"].line.dash, "dash")
         self.assertEqual(traces["실측 기온"].yaxis, "y")
         self.assertEqual(traces["예보 강수량"].type, "bar")
