@@ -24,8 +24,8 @@ except ImportError:
 
 from utils.operations_assistant import render_operations_assistant
 from utils.live_data_probe import KST
-from utils.daily_forecast import baseline_for, eligible_forecasts, recent_pairs
-from utils.live_views import analysis_for, analysis_records, format_time, get_live_store, live_ai_context, live_stage
+from utils.daily_forecast import recent_pairs
+from utils.live_views import baseline_for, eligible_forecasts, format_time, get_live_store, live_ai_context, live_stage, scenario_basis, select_operating_basis
 from utils.ai_text_sanitizer import sanitize_ai_text
 from utils.page_header import render_page_title
 from utils.relocation_settings import load_relocation_settings
@@ -1733,26 +1733,23 @@ def render_live_report():
         render_operations_assistant("live_report", context=live_ai_context(latest, view.message))
         st.info("진단 보고서에 사용할 운영 분석이 없습니다.")
         return
-    records, current_key = analysis_records(latest)
-    options = sorted({day for day, _ in records}, reverse=True)
     first, second, third, fourth = st.columns([1.4, 1, 1.1, 1.1])
-    day = first.selectbox("기준 날짜", options, key="ai_report_date_select")
-    available = sorted([hour for date, hour in records if date == day], reverse=True)
-    hour = second.selectbox("운영 기준 시각", available, format_func=lambda h: f"{h:02d}:00",
-                            key="ai_report_rolling_reference_hour")
-    stage = third.selectbox("프로모션 단계", [1, 2, 3], index=live_stage()-1, format_func=lambda n: f"{n}단계",
+    chosen = select_operating_basis(first, second, view, "live_report",
+                                    widget_keys=("ai_report_date_select", "ai_report_rolling_reference_hour"))
+    analysis = chosen.analysis
+    if analysis is None:
+        st.warning(chosen.message)
+        return
+    historical = analysis is not latest
+    basis_key = scenario_basis(analysis), live_stage(analysis)
+    if st.session_state.get("live_report_basis_stage") != basis_key:
+        st.session_state["live_report_basis_stage"] = basis_key
+        if "ai_report_stage_select" in st.session_state:
+            st.session_state["ai_report_stage_select"] = basis_key[1]
+    stage = third.selectbox("프로모션 단계", [1, 2, 3], index=basis_key[1] - 1, format_func=lambda n: f"{n}단계",
                             key="ai_report_stage_select")
     window = fourth.selectbox("최근 실적 비교 구간", [2, 3], index=1, format_func=lambda h: f"최근 {h}시간",
                               key="ai_report_rolling_recent_window")
-    historical = (day, hour) != current_key
-    try:
-        analysis = analysis_for(records, (day, hour), latest)
-    except (OSError, ValueError, KeyError):
-        st.warning("선택한 분석 기록을 읽을 수 없습니다.")
-        return
-    if analysis.issue or analysis.reference_at != pd.Timestamp(day, tz=KST) + pd.Timedelta(hours=hour):
-        st.warning("선택한 기준 시각의 분석 기록을 확인할 수 없습니다.")
-        return
     scope = live_ai_context(analysis, None if historical else view.message, stage=stage)
     if historical:
         scope["데이터 범위"] = "과거 발행 입력으로 재현한 분석 · 대응안은 현재 정책으로 시뮬레이션"

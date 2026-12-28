@@ -52,6 +52,22 @@ def read_forecast_record(path, day, cutoff):
         return pd.DataFrame()
 
 
+def rolling_chart_forecast(analysis):
+    """Exclude baseline rows reused by stock-only publications from the rolling series."""
+    prediction = analysis.prediction
+    publication = analysis.publication
+    if publication is None or not publication.folder.name.startswith("stock-"):
+        return prediction
+    path = publication.forecast_path
+    try:
+        audit = pd.read_csv(path.with_name(f"{path.stem}_audit.csv"),
+                            usecols=[*KEYS, "forecast_origin"], dtype={"대여소_ID": "string"})
+    except (OSError, ValueError):
+        return prediction.iloc[:0]
+    updated = audit.loc[audit["forecast_origin"].eq("updated"), KEYS].drop_duplicates()
+    return prediction.merge(updated, on=KEYS, validate="one_to_one")
+
+
 def read_day_records(day, cutoff, publication, reference_hour):
     """Recover earlier demand and simulated reference hours from same-day run artifacts."""
     token = f"demand_forecast_{day:%Y%m%d}.csv"

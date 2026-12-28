@@ -17,10 +17,11 @@ from utils.kakao_station_map import render_kakao_station_map
 from utils.kma_weather import WeatherError, fetch_aws_hour, load_kma_api_key
 from utils.live_analysis import LIVE_ANALYSIS_SCHEMA_VERSION, LiveAnalysisStore, LiveAnalysisView, OperationsDatabaseMismatch, STOCK_DELAY, load_live_analysis
 from utils.live_data_probe import KST
-from utils.live_display_history import read_day_records
+from utils.live_display_history import read_day_records, rolling_chart_forecast
 from utils.live_refresh import report_publications
 from utils.live_operations import check_operations_database, load_neon_database_url
 from utils.operations_assistant import render_operations_assistant
+from utils.operations_detail_charts import USAGE_ACTUAL_COLORS, USAGE_ACTUAL_OPACITY, USAGE_PREDICTION_COLOR
 from utils.page_header import render_page_title
 from utils.promotion_map import get_kakao_map_js_key
 from utils.weather_prediction_inputs import read_stored_forecasts, select_forecasts
@@ -56,29 +57,28 @@ def analysis_for(records, key, latest):
     return analysis
 
 
-def select_operating_basis(date_area, hour_area, view, page_key):
+def select_operating_basis(date_area, hour_area, view, page_key, *, widget_keys=None):
     records, latest_key = analysis_records(view.analysis)
     if latest_key is None:
         return view
     days = sorted({day for day, _ in records}, reverse=True)
     saved_day, saved_hour = st.session_state.get("operating_basis", (None, None))
     day = saved_day if saved_day in days else latest_key[0]
-    day_key = f"{page_key}_basis_day"
+    day_key, hour_key = widget_keys or (f"{page_key}_basis_day", f"{page_key}_basis_hour")
     if day_key in st.session_state and st.session_state[day_key] != day:
         st.session_state[day_key] = day
     day = date_area.selectbox(
         "운영 기준일", days, index=days.index(day), format_func=str,
-        key=day_key, on_change=_save_basis_day, args=(page_key, latest_key),
+        key=day_key, on_change=_save_basis_day, args=(day_key, latest_key),
     )
     hours = sorted([hour for date, hour in records if date == day], reverse=True)
     hour = saved_hour if saved_day == day and saved_hour in hours else hours[0]
-    hour_key = f"{page_key}_basis_hour"
     if hour_key in st.session_state and st.session_state[hour_key] != hour:
         st.session_state[hour_key] = hour
     hour = hour_area.selectbox(
         "분석 기준 시간대", hours, index=hours.index(hour),
         format_func=lambda value: f"{value:02d}:00",
-        key=hour_key, on_change=_save_basis_hour, args=(page_key, latest_key),
+        key=hour_key, on_change=_save_basis_hour, args=(day_key, hour_key, latest_key),
     )
     key = day, hour
     if key == latest_key:
@@ -89,20 +89,19 @@ def select_operating_basis(date_area, hour_area, view, page_key):
         return LiveAnalysisView(None, view.last_attempt, "선택한 분석 기록을 읽을 수 없습니다.")
 
 
-def _save_basis_day(page_key, latest_key):
-    day = st.session_state[f"{page_key}_basis_day"]
+def _save_basis_day(day_key, latest_key):
+    day = st.session_state[day_key]
     st.session_state["operating_basis"] = (None if day == latest_key[0] else day, None)
 
 
-def _save_basis_hour(page_key, latest_key):
-    key = (
-        st.session_state[f"{page_key}_basis_day"], st.session_state[f"{page_key}_basis_hour"]
-    )
+def _save_basis_hour(day_key, hour_key, latest_key):
+    key = st.session_state[day_key], st.session_state[hour_key]
     st.session_state["operating_basis"] = (None, None) if key == latest_key else key
 
 
-def _reset_operating_basis():
+def _request_live_refresh():
     st.session_state.pop("operating_basis", None)
+    st.session_state["live_refresh_requested"] = True
 
 
 @st.cache_resource(show_spinner=False)
@@ -146,8 +145,14 @@ def format_count(value, unit="대") -> str:
     return "미확인" if pd.isna(value) else f"{value:,.0f}{unit}"
 
 
-def live_stage() -> int:
-    return st.session_state.get(STAGE_STATE, 3)
+def scenario_basis(analysis):
+    return analysis.day, analysis.reference_at, analysis.observed_at, analysis.prepared_at
+
+
+def live_stage(analysis) -> int:
+    if analysis is not None and st.session_state.get("live_policy_basis") == scenario_basis(analysis):
+        return st.session_state.get(STAGE_STATE, 3)
+    return 3
 
 
 def station_display_name(station_id, name):
@@ -187,12 +192,58 @@ def usage_slot_counts(analysis, now: datetime) -> tuple[int, int, int] | None:
     return len(saved), len(due - saved), len(due)
 
 
+def live_weather_context(analysis):
+    """Summarize the weather already stored with the selected analysis in KST."""
+    publication = getattr(analysis, "publication", None)
+    cutoff = pd.Timestamp(publication.cutoff if publication else analysis.prepared_at).tz_convert(KST)
+    day = analysis.day.date()
+    metrics = {"기온": "기온(°C)", "강수량": "강수량(mm)", "습도": "습도(%)", "풍속": "풍속(m/s)"}
+
+    def records(frame, *, time_col, extra_times=(), earliest=None):
+        if frame.empty or time_col not in frame:
+            return []
+        data = frame.copy()
+        for field in (time_col, *(name for name, _ in extra_times)):
+            if field in data:
+                data[field] = pd.to_datetime(data[field], utc=True, errors="coerce").dt.tz_convert(KST)
+        times = data[time_col]
+        selected = times.dt.date.eq(day)
+        if earliest is None:
+            selected &= times.le(cutoff)
+        else:
+            selected &= times.ge(earliest)
+        for source, _ in extra_times:
+            if source in ("received_at", "weather_received_at", "weather_issued_at", "as_of") and source in data:
+                selected &= data[source].le(cutoff)
+        sort_fields = [time_col, *(col for col in ("as_of", "received_at") if col in data)]
+        data = data.loc[selected].sort_values(sort_fields).drop_duplicates(time_col, keep="last")
+        result = []
+        for row in data.to_dict("records"):
+            values = {label: round(float(row[name]), 2) if pd.notna(row.get(name)) else None
+                      for name, label in metrics.items()}
+            if any(value is not None for value in values.values()):
+                result.append({
+                    "시각(KST)": row[time_col].strftime("%H:%M"),
+                    **{label: row[key].strftime("%m-%d %H:%M") if pd.notna(row.get(key)) else None
+                       for key, label in extra_times if key != "as_of"},
+                    **values,
+                })
+        return result
+
+    observed = records(analysis.observed_weather, time_col="observed_at",
+                       extra_times=(("rain_start_at", "1시간 강수 구간 시작(KST)"), ("received_at", "수신 시각(KST)")))
+    forecast = records(analysis.forecast_weather, time_col="target_at", earliest=analysis.reference_at or cutoff.floor("h"),
+                       extra_times=(("weather_issued_at", "발표 시각(KST)"), ("weather_received_at", "수신 시각(KST)"),
+                                    ("as_of", "")))
+    return {"관측 지점": "강서 AWS(404)", "시간대별 실측": observed, "수요 예측에 저장된 기상 예보": forecast}
+
+
 def live_ai_context(analysis, message=None, *, stage=None) -> dict:
     context = {"데이터 범위": "강서구 실시간 운영", "갱신 상태": message,
                "실제 운영 작업": "프로모션 발송 및 차량 작업 완료 기록 미확인"}
     if analysis is None:
         return context
-    stage = live_stage() if stage is None else stage
+    stage = live_stage(analysis) if stage is None else stage
     publication = getattr(analysis, "publication", None)
 
     def quantity(series):
@@ -216,6 +267,7 @@ def live_ai_context(analysis, message=None, *, stage=None) -> dict:
         "수요 예측": {"입력 마감 시각(KST)": format_time(analysis.demand_cutoff),
                     "기준 시간대 이후 대여 예측(건)": quantity(forecasts["대여예측건수"]),
                     "기준 시간대 이후 반납 예측(건)": quantity(forecasts["반납예측건수"])},
+        "기상": live_weather_context(analysis),
         "운영 시뮬레이션": {"기준 시간대 예상 운영 상태": analysis.reference_rows["운영상태"].value_counts().to_dict(),
                         "프로모션 단계": stage, "대응안 모의 효과": plan_totals(analysis.responses.get(stage)) or None},
         "분석 제약": analysis.issue, "데이터 안내": list(analysis.notes),
@@ -231,6 +283,9 @@ KPI_ACCENT_COLORS = (
     "#E45756",  # 5. 코랄
     "#64748B",  # 6. 슬레이트
 )
+
+STATUS_KPI_COLORS = tuple(KPI_ACCENT_COLORS[index] for index in (4, 0, 2, 3))
+
 
 def show_status_kpi_card(label, value, accent_color, help_text=None):
     """운영 현황 KPI를 색상 강조 카드로 표시한다."""
@@ -276,68 +331,54 @@ def render_status_cards(analysis):
     rows = analysis.reference_rows.dropna(subset=["하한재고", "상한재고"])
     counts = rows["운영상태"].value_counts()
     cards = st.columns(4, gap="medium")
-    for card, (status, label, color) in zip(cards[:3], (
-        ("공급부족", "공급 부족 정류소", 4), ("적정", "적정 정류소", 0), ("공급과잉", "공급 과잉 정류소", 2),
-    ), strict=True):
+    statuses = (("공급부족", "공급 부족 정류소"), ("적정", "적정 정류소"), ("공급과잉", "공급 과잉 정류소"))
+    for card, (status, label), color in zip(cards[:3], statuses, STATUS_KPI_COLORS[:3], strict=True):
         with card:
             value = f"{counts.get(status, 0):,}개" if not rows.empty else "미확인"
-            show_status_kpi_card(label, value, KPI_ACCENT_COLORS[color])
+            show_status_kpi_card(label, value, color)
     with cards[3]:
         unmet = analysis.projection["예상_미충족대여수요"].sum(min_count=1)
-        show_status_kpi_card("예상 미충족 대여 수요", format_count(unmet), KPI_ACCENT_COLORS[3],
+        show_status_kpi_card("예상 미충족 대여 수요", format_count(unmet), STATUS_KPI_COLORS[3],
                              "재고 부족으로 충족하지 못할 것으로 예상되는 기준 시각 이후의 대여 수요입니다.")
 
 
-def render_live_header(title: str, assistant_page: str, *, compact: bool = False, subtitle=None, select_basis=False):
+def render_live_header(title: str, assistant_page: str, *, subtitle=None):
     now = datetime.now(KST)
-    show_clock = assistant_page != "live_dashboard"
-    with st.container(key="live_dashboard_header" if compact else None):
-        if compact:
-            st.markdown(
-                """<style>
-                .st-key-live_dashboard_header h1 { font-size: clamp(1.55rem, 3vw, 2.5rem) !important; }
-                .st-key-live_dashboard_header [data-testid="stMetricLabel"] p { font-size: .78rem !important; }
-                .st-key-live_dashboard_header [data-testid="stMetricValue"] { font-size: .95rem !important; }
-                </style>""", unsafe_allow_html=True,
-            )
-            title_col, *clocks, refresh_col = st.columns(
-                [3.25, 1.15, 1.1, 1.05, *([1] if show_clock else []), 1.28],
-                gap="small", vertical_alignment="center",
-            )
-            refresh_area = refresh_col.container(horizontal=True, horizontal_alignment="right")
+    force = st.session_state.pop("live_refresh_requested", False)
+    view = get_live_store().get(now, force=force and not public_mode())
+    latest = view.analysis
+    with st.container(key="live_dashboard_header"):
+        st.markdown(
+            """<style>
+            .st-key-live_dashboard_header h1 { font-size: clamp(1.55rem, 3vw, 2.5rem) !important; }
+            </style>""", unsafe_allow_html=True,
+        )
+        title_col, date_area, hour_area, refresh_col = st.columns(
+            [3.7, 1.2, 1.15, 1.45], gap="small", vertical_alignment="center",
+        )
+        if latest is not None and latest.reference_at is not None:
+            view = select_operating_basis(date_area, hour_area, view, assistant_page)
         else:
-            title_col, refresh_area = st.columns([5, 1.4], vertical_alignment="center")
+            date_area.metric("운영 기준일", "미확인" if latest is None else f"{latest.day:%Y-%m-%d}")
+            hour_area.metric("분석 기준 시간대", "미확인")
+        analysis = view.analysis
         with title_col:
             with st.container(horizontal=True, vertical_alignment="center"):
                 render_page_title(title)
-                if subtitle:
-                    st.caption(subtitle)
-        refresh = refresh_area.button(
-            "최신 분석 갱신", key="refresh_live_analysis", disabled=public_mode(),
-            on_click=_reset_operating_basis,
-            help=("공개 데모의 저장 스냅샷은 새 발행본을 배포하면 갱신됩니다." if public_mode()
-                  else "최신 정상 발행본으로 돌아갑니다. 새 발행은 로컬 예측 작업에서 수행합니다."),
-        )
-        view = get_live_store().get(now, force=refresh)
-        latest = view.analysis
-        if select_basis and latest is not None:
-            if not compact:
-                clocks = st.columns(4)
-            view = select_operating_basis(clocks[0], clocks[1], view, assistant_page)
-        analysis = view.analysis
+                if subtitle and analysis is not None:
+                    st.caption(subtitle(analysis))
         st.session_state[f"{assistant_page}_historical"] = analysis is not None and analysis is not latest
-        reference = ("미확인" if analysis is None or analysis.reference_at is None
-                     else f"{analysis.reference_at:%H}:00–{analysis.reference_at:%H}:59")
-        if compact or analysis is not None:
-            if not compact:
-                clocks = st.columns(4) if not select_basis else clocks
-            if not select_basis or latest is None:
-                clocks[0].metric("운영 기준일", "미확인" if analysis is None else analysis.day.strftime("%Y-%m-%d"))
-                clocks[1].metric("분석 기준 시간대", reference)
-            clocks[2].metric("재고 수집 시각", format_time(None if analysis is None else analysis.observed_at))
-            if show_clock:
-                clocks[3].metric("현재 시각(KST)", now.strftime("%H:%M:%S"))
-
+        collected_at = format_time(None if analysis is None else analysis.observed_at)
+        recorded_at = format_time(None if analysis is None else analysis.prepared_at)
+        time_help = f"재고 수집 {collected_at} KST · 마지막 분석 {recorded_at} KST"
+        with refresh_col.container(horizontal=True, horizontal_alignment="right", vertical_alignment="center"):
+            if public_mode():
+                st.caption("저장 데이터", help=time_help)
+            st.button(
+                "최신 분석 갱신", key="refresh_live_analysis", disabled=public_mode(),
+                on_click=_request_live_refresh,
+                help=f"{time_help}\n\n최신 정상 발행본을 다시 읽습니다.",
+            )
 
     if analysis is None:
         st.warning(view.message or "표시할 운영 분석이 없습니다.")
@@ -362,19 +403,27 @@ def hourly_usage(events: pd.DataFrame, prediction: pd.DataFrame, day: pd.Timesta
     return table
 
 
-def daily_demand_chart_data(events, updated, baseline, day):
-    """Fill missing rolling forecasts with saved day-ahead values for the same station and hour."""
-    standard = hourly_usage(events.iloc[:0], baseline, day)
-    if updated.empty or baseline.empty:
-        return hourly_usage(events, updated, day), standard
+def dashboard_rolling_forecast(analysis):
+    if public_mode():
+        from utils.public_snapshot import manifest, table
+        if manifest().get("has_rolling_prediction"):
+            return table("rolling_prediction")
+    return rolling_chart_forecast(analysis)
 
-    keys = ["대여소_ID", "기준_시간대"]
-    updated_keys = pd.MultiIndex.from_frame(updated[keys])
-    supplement = baseline.loc[~pd.MultiIndex.from_frame(baseline[keys]).isin(updated_keys)]
-    combined = pd.concat([updated, supplement], ignore_index=True)
-    usage = hourly_usage(events, combined, day)
-    usage["기준예측_보완"] = supplement.groupby("기준_시간대").size().reindex(usage.index, fill_value=0)
-    return usage, standard
+
+def daily_demand_chart_data(analysis, updated, baseline):
+    """Keep confirmed actuals and the two forecast vintages independent."""
+    events = analysis.events
+    slots = getattr(analysis, "source_slots", None)
+    hours = [] if slots is None else slots.loc[slots["status"].eq("success"), "hour"]
+    events = events.loc[events["hour"].isin(hours)]
+    if analysis.reference_at is not None:
+        hour = analysis.reference_at.hour
+        events = events.loc[events["hour"].lt(hour)]
+        updated = updated.loc[updated["기준_시간대"].ge(hour)]
+    if not analysis.prediction.empty:
+        events = events.loc[events["station_id"].isin(analysis.prediction["대여소_ID"])]
+    return hourly_usage(events, updated, analysis.day), hourly_usage(events.iloc[:0], baseline, analysis.day)
 
 
 @st.cache_data(ttl=300, show_spinner=False)
@@ -441,7 +490,7 @@ TOP_LEGEND = dict(orientation="h", x=1, xanchor="right", y=1.04, yanchor="bottom
 
 
 def format_day_chart(figure, day):
-    figure.update_xaxes(type="date", tickformat="%H:%M", tick0=day, dtick=7200000,
+    figure.update_xaxes(type="date", tickformat="%H:%M", hoverformat="%H:%M", tick0=day, dtick=7200000,
                         range=[day - pd.Timedelta(minutes=30), day + pd.Timedelta(hours=23, minutes=30)])
     figure.update_layout(height=425, margin=dict(t=92, b=38, l=5, r=8), hovermode="x unified",
                          barmode="group", legend=TOP_LEGEND)
@@ -450,25 +499,17 @@ def format_day_chart(figure, day):
 
 def usage_figure(usage, baseline, day, *, kind=None):
     figure = go.Figure()
-    for name, actual, forecast, color, light in (("대여", "rent", "대여예측건수", "#245D9B", "#9ABFE3"),
-                                                 ("반납", "return", "반납예측건수", "#127660", "#8AD2BD")):
+    for name, actual, forecast in (("대여", "rent", "대여예측건수"), ("반납", "return", "반납예측건수")):
         if kind is not None and name != kind:
             continue
         if usage[actual].notna().any():
-            figure.add_bar(x=usage["시각"], y=usage[actual], name=f"실제 {name}", marker_color=light)
-        for source, label, dash in ((baseline, "일일 기준", "solid"), (usage, "갱신", "dash")):
+            figure.add_bar(x=usage["시각"], y=usage[actual], name=f"실제 {name}",
+                           marker=dict(color=USAGE_ACTUAL_COLORS[name], opacity=USAGE_ACTUAL_OPACITY))
+        for source, label, dash in ((baseline, "일일 기준", "dot"), (usage, "갱신", "solid")):
             if source[forecast].notna().any():
-                baseline_rows = source.get("기준예측_보완") if source is usage else None
-                trace_options = {}
-                if baseline_rows is not None and baseline_rows.gt(0).any():
-                    trace_options = {
-                        "customdata": baseline_rows.fillna(0),
-                        "hovertemplate": "%{y:,.1f}건<br>일일 기준 예측 보완 %{customdata:d}개 정류소",
-                    }
-                suffix = " (기준 포함)" if trace_options else ""
-                figure.add_scatter(x=source["시각"], y=source[forecast], name=f"{label} 예측 {name}{suffix}",
-                                   mode="lines+markers", connectgaps=False, line=dict(color=color, dash=dash),
-                                   **trace_options)
+                figure.add_scatter(x=source["시각"], y=source[forecast], name=f"{label} 예측 {name}",
+                                   mode="lines+markers", connectgaps=False, line=dict(color=USAGE_PREDICTION_COLOR, dash=dash),
+                                   hovertemplate="%{y:,.1f}건")
     figure.update_yaxes(title_text=f"{kind or '이용'} 건수", rangemode="tozero")
     return format_day_chart(figure, day).update_layout(height=300, margin=dict(t=52, b=28, l=5, r=8))
 
@@ -489,13 +530,35 @@ def weather_figure(observed_weather, forecast_weather, day):
         rain = _weather_plot_values(weather, rain_time, "강수량", hours)
         if rain.notna().any():
             figure.add_bar(x=hours, y=rain, name=f"{label} 강수량", marker_color=rain_color, secondary_y=True,
-                           hovertemplate="%{x|%H시}부터 1시간 %{y:.1f} mm", opacity=.7)
+                           hovertemplate="%{x|%H:%M}부터 1시간 %{y:.1f} mm", opacity=.7)
     figure.update_yaxes(title_text="기온 (°C)", secondary_y=False)
     figure.update_yaxes(title_text="시간 강수량 (mm)", rangemode="tozero", showgrid=False, secondary_y=True)
     return format_day_chart(figure, day)
 
 
+def observed_weather_figures(observed, day):
+    temperature = weather_figure(observed, pd.DataFrame(), day)
+    hours = pd.date_range(day, periods=24, freq="h")
+    wind_humidity = make_subplots(specs=[[{"secondary_y": True}]])
+    humidity = _weather_plot_values(observed, "observed_at", "습도", hours)
+    if humidity.notna().any():
+        wind_humidity.add_scatter(x=hours, y=humidity, name="실측 습도", mode="lines+markers",
+                                  connectgaps=False, line=dict(color="#16756A"), hovertemplate="%{y:.1f}%",
+                                  secondary_y=False)
+    wind = _weather_plot_values(observed, "observed_at", "풍속", hours)
+    if wind.notna().any():
+        wind_humidity.add_bar(x=hours, y=wind, name="실측 풍속", marker_color="#7B6CBB", opacity=.68,
+                              hovertemplate="%{y:.1f} m/s", secondary_y=True)
+    wind_humidity.update_yaxes(title_text="습도 (%)", range=[0, 100], secondary_y=False)
+    wind_humidity.update_yaxes(title_text="풍속 (m/s)", rangemode="tozero", showgrid=False, secondary_y=True)
+    format_day_chart(wind_humidity, day)
+    return tuple(figure.update_layout(height=300, margin=dict(t=52, b=28, l=5, r=8))
+                 for figure in (temperature, wind_humidity))
+
+
 def _weather_plot_values(weather, time_column, value_column, hours):
+    if weather.empty or not {time_column, value_column} <= set(weather):
+        return pd.Series(index=hours, dtype=float)
     timestamps = pd.to_datetime(weather[time_column], utc=True).dt.tz_convert("Asia/Seoul").dt.tz_localize(None)
     values = weather.set_index(timestamps)[value_column]
     return values.loc[~values.index.duplicated(keep="last")].reindex(hours)

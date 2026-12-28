@@ -12,8 +12,8 @@ from streamlit.testing.v1 import AppTest
 
 from utils import live_analysis, live_refresh
 from utils.kma_weather import KST
-from utils.live_display_history import read_day_records
-from utils.live_views import daily_demand_chart_data, hourly_usage, station_label, usage_slot_counts, usage_figure, weather_figure
+from utils.live_display_history import read_day_records, rolling_chart_forecast
+from utils.live_views import daily_demand_chart_data, hourly_usage, live_weather_context, station_label, usage_slot_counts, usage_figure, weather_figure
 from utils.promotion_simulator import load_current_promotion_settings
 from utils.relocation_route_ui import create_work_order_excel
 
@@ -91,8 +91,8 @@ class LiveDashboardTests(unittest.TestCase):
         app.switch_page("pages/live_details.py").run()
         self.assertFalse(app.exception)
         self.assertEqual([item.label for item in app.tabs], ["전체 운영 추이", "정류소별 운영 현황", "정류소별 상세 분석"])
-        detail_metrics = {item.label: item.value for item in app.metric}
-        self.assertEqual(detail_metrics["재고 수집 시각"], metrics["재고 수집 시각"])
+        self.assertFalse({"재고 수집 시각", "현재 시각(KST)"} & {item.label for item in app.metric})
+        self.assertIn("재고 수집", app.button(key="refresh_live_analysis").proto.help)
         self.assertEqual(app.selectbox(key="live_details_basis_day").options[0], str(self.day))
         self.assertIn("ST-1069", app.selectbox(key="live_detail_station").options)
         self.assertNotIn("ST-1069 · ST-1069", app.selectbox(key="live_detail_station").options)
@@ -148,7 +148,8 @@ class LiveDashboardTests(unittest.TestCase):
             app.switch_page("pages/live_history.py").run()
             app.selectbox(key="history_primary_day").select(self.day - timedelta(days=1)).run()
             self.assertFalse(app.exception)
-            self.assertIn("실제 대여량 차이", {item.label for item in app.metric})
+            self.assertTrue(any("실제 대여량 차이" in item.value and "border-top: 4px solid #E45756" in item.value
+                                for item in app.markdown))
             self.assertTrue(any("조회일 3건" in item.value for item in app.caption))
             self.assertNotIn("재고 관측 시각", app.dataframe[0].value)
             historical.assert_called_once()
@@ -174,7 +175,12 @@ class LiveDashboardTests(unittest.TestCase):
         with patch("utils.live_views.report_publications", return_value={(self.day, 8): object()}), patch(
             "utils.live_views.archived_analysis", return_value=past,
         ):
-            app.run()
+            app.switch_page("pages/live_promotion.py").run()
+            app.radio(key="live_promotion_stage_widget").set_value(2).run()
+            app.button(key="confirm_promotion").click().run()
+            app.button(key="apply_promotion").click().run()
+            app.button(key="stay_promotion").click().run()
+            app.switch_page("pages/live_dashboard.py").run()
             app.selectbox(key="live_dashboard_basis_hour").set_value(8).run()
             self.assertFalse(app.exception)
             app.switch_page("pages/live_details.py").run()
@@ -183,10 +189,52 @@ class LiveDashboardTests(unittest.TestCase):
             app.switch_page("pages/live_promotion.py").run()
             self.assertFalse(app.exception)
             self.assertTrue(app.button(key="confirm_promotion").disabled)
+            self.assertEqual(app.radio(key="live_promotion_stage_widget").value, 3)
+            app.switch_page("pages/ai_report.py").run()
+            self.assertFalse(app.exception)
+            self.assertEqual(app.selectbox(key="ai_report_rolling_reference_hour").value, 8)
+            self.assertEqual(app.selectbox(key="ai_report_stage_select").value, 3)
+            app.switch_page("pages/live_promotion.py").run()
             app.button(key="refresh_live_analysis").click().run()
             self.assertEqual(app.selectbox(key="live_promotion_basis_hour").value, 9)
             self.assertFalse(app.exception)
             self.assertFalse(app.button(key="confirm_promotion").disabled)
+
+    def test_reused_day_ahead_rows_never_enter_the_rolling_series(self):
+        folder = self.directory / "stock-fixture"
+        folder.mkdir()
+        stock_at = self.live["stock"]["observed_at"].max()
+        publication = live_refresh.Publication(folder, 1, stock_at, stock_at)
+        prediction = pd.DataFrame({
+            "대여소_ID": ["ST-A", "ST-A"], "기준_시간대": [9, 10],
+            "대여예측건수": [4, 5], "반납예측건수": [1, 2],
+        })
+        audit = prediction.assign(forecast_origin=["baseline", "updated"])
+        path = publication.forecast_path
+        analysis = replace(live_analysis.load_live_analysis(datetime.now(KST)), publication=publication,
+                           prediction=prediction)
+        audit.to_csv(path.with_name(f"{path.stem}_audit.csv"), index=False)
+
+        self.assertEqual(rolling_chart_forecast(analysis)["기준_시간대"].tolist(), [10])
+
+    def test_assistant_receives_selected_weather_with_operator_question(self):
+        app = AppTest.from_file(APP, default_timeout=15).run()
+        with patch("utils.operations_assistant.OpenAI", object()), patch(
+            "utils.operations_assistant._get_config", return_value="FIXTURE",
+        ), patch("utils.operations_assistant._stream_nvidia", return_value=iter(["09시 강서 AWS 관측 기온은 4°C입니다."])) as model:
+            app.button(key="open_operations_assistant_live_dashboard").click().run()
+            self.assertFalse(app.exception)
+            app.button(key="ops_assistant_prompt_live_dashboard_2").click().run()
+            self.assertFalse(app.exception)
+            model.assert_called_once()
+            system, question = model.call_args.args[0]
+            self.assertIn('"기온(°C)": 4.0', system["content"])
+            self.assertIn('"강수량(mm)": 0.0', system["content"])
+            self.assertIn("단정하지 않는다", system["content"])
+            self.assertIn("실측 기상", question["content"])
+            app.button(key="assistant_close").click().run()
+            self.assertFalse(app.session_state["assistant_open"])
+            self.assertTrue(app.session_state["operations_assistant_history"])
 
     def test_station_labels_preserve_ids_and_parentheses(self):
         labels = {"ST-1062": "1150. 송정역 1번출구 (ST-1062)", "ST-B": "B (동문)"}
@@ -308,10 +356,10 @@ class LiveDashboardTests(unittest.TestCase):
         with patch("utils.live_operations.collect_and_save_stock") as collect, patch("utils.live_views.datetime") as clock:
             clock.now.return_value = self.live["stock"]["observed_at"].max() + timedelta(minutes=10)
             app = AppTest.from_file(APP, default_timeout=10).run().switch_page("pages/live_details.py").run()
-            initial = {item.label: item.value for item in app.metric}["재고 수집 시각"]
+            initial = app.button(key="refresh_live_analysis").proto.help
             app.button(key="refresh_live_analysis").click().run()
             self.assertFalse(app.exception)
-            same = {item.label: item.value for item in app.metric}["재고 수집 시각"]
+            same = app.button(key="refresh_live_analysis").proto.help
             self.assertEqual(same, initial)
             stock = self.live["stock"]
             latest = stock.loc[stock["observed_at"].eq(stock["observed_at"].max())].copy()
@@ -319,8 +367,8 @@ class LiveDashboardTests(unittest.TestCase):
             self.live["stock"] = pd.concat([stock, latest], ignore_index=True)
             app.button(key="refresh_live_analysis").click().run()
             self.assertFalse(app.exception)
-            new = {item.label: item.value for item in app.metric}["재고 수집 시각"]
-            self.assertTrue(new.endswith("09:35:00"))
+            new = app.button(key="refresh_live_analysis").proto.help
+            self.assertIn("09:35:00 KST", new)
             self.assertEqual(self.reader.call_count, 3)
             collect.assert_not_called()
 
@@ -398,22 +446,55 @@ class SharedAnalysisTests(unittest.TestCase):
 
 
 class DashboardChartTests(unittest.TestCase):
-    def test_rolling_chart_fills_only_with_saved_baseline_and_keeps_an_uncovered_hour_blank(self):
+    def test_daily_chart_keeps_three_series_and_preserves_missing_values(self):
+        from types import SimpleNamespace
+
         day = pd.Timestamp("2026-12-21")
-        events = pd.DataFrame({"hour": [0, 1], "rent": [0, 2], "return": [3, 1]})
+        events = pd.DataFrame({"hour": [0, 1, 2], "station_id": ["A"] * 3, "rent": [0, 2, 7], "return": [3, 1, 5]})
         fields = ["대여소_ID", "기준_시간대", "대여예측건수", "반납예측건수"]
-        baseline = pd.DataFrame([("A", 0, 5, 6), ("A", 1, 5, 6), ("B", 1, 1, 2)], columns=fields)
+        baseline = pd.DataFrame([("A", h, 5, 6) for h in range(24)], columns=fields)
         updated = pd.DataFrame([("A", 1, 8, 9), ("A", 2, 3, 4)], columns=fields)
+        analysis = SimpleNamespace(
+            events=events, day=day, prediction=updated, reference_at=day + pd.Timedelta(hours=2),
+            source_slots=pd.DataFrame({"hour": [0, 2], "status": ["success", "success"]}),
+        )
 
-        usage, standard = daily_demand_chart_data(events, updated, baseline, day)
+        usage, standard = daily_demand_chart_data(analysis, updated, baseline)
 
-        self.assertEqual(usage["대여예측건수"].iloc[:3].tolist(), [5, 9, 3])
-        self.assertEqual(usage["반납예측건수"].iloc[:3].tolist(), [6, 11, 4])
-        self.assertEqual(usage["기준예측_보완"].iloc[:3].tolist(), [1, 1, 0])
-        self.assertTrue(pd.isna(usage.loc[3, "대여예측건수"]))
-        self.assertEqual(standard.loc[1, "대여예측건수"], 6)
+        self.assertEqual(usage.loc[0, "rent"], 0)
+        self.assertTrue(usage["rent"].iloc[1:].isna().all())
+        self.assertEqual(usage.loc[2, "대여예측건수"], 3)
+        self.assertTrue(pd.isna(usage.loc[1, "대여예측건수"]))
+        self.assertEqual(standard["대여예측건수"].tolist(), [5] * 24)
         figure = usage_figure(usage, standard, day, kind="대여")
-        self.assertIn("갱신 예측 대여 (기준 포함)", [trace.name for trace in figure.data])
+        traces = {trace.name: trace for trace in figure.data}
+        self.assertEqual(traces["일일 기준 예측 대여"].line.dash, "dot")
+        self.assertEqual(traces["갱신 예측 대여"].line.dash, "solid")
+        self.assertEqual(figure.layout.xaxis.hoverformat, "%H:%M")
+
+    def test_weather_context_drops_late_rows_and_keeps_unknown_distinct_from_zero(self):
+        from types import SimpleNamespace
+
+        day = pd.Timestamp("2026-12-21")
+        hours = pd.date_range(day, periods=24, freq="h", tz=KST)
+        observations = pd.DataFrame({
+            "observed_at": [hours[8], hours[9]], "received_at": [hours[8], hours[10]],
+            "rain_start_at": [hours[7], hours[8]], "강수량": [0., 3.], "풍속": [None, 2.],
+        })
+        forecasts = pd.DataFrame({
+            "target_at": [hours[10], hours[11]], "as_of": [hours[9], hours[10]],
+            "weather_received_at": [hours[9], hours[10]], "기온": [4., 5.],
+        })
+        data = SimpleNamespace(day=day, reference_at=hours[9], prepared_at=hours[9], publication=None,
+                               observed_weather=observations, forecast_weather=forecasts)
+
+        context = live_weather_context(data)
+        observed, = context["시간대별 실측"]
+        forecast, = context["수요 예측에 저장된 기상 예보"]
+        self.assertEqual(observed["시각(KST)"], "08:00")
+        self.assertEqual(observed["강수량(mm)"], 0)
+        self.assertIsNone(observed["풍속(m/s)"])
+        self.assertEqual(forecast["시각(KST)"], "10:00")
 
     def test_carryover_return_does_not_fill_missing_source_hours(self):
         from types import SimpleNamespace
@@ -444,8 +525,8 @@ class DashboardChartTests(unittest.TestCase):
         weather = weather_figure(actual_weather, forecast_weather, day)
         traces = {trace.name: trace for trace in (*figure.data, *weather.data)}
         self.assertEqual(traces["실제 대여"].type, "bar")
-        self.assertEqual(traces["일일 기준 예측 반납"].line.dash, "solid")
-        self.assertEqual(traces["갱신 예측 반납"].line.dash, "dash")
+        self.assertEqual(traces["일일 기준 예측 반납"].line.dash, "dot")
+        self.assertEqual(traces["갱신 예측 반납"].line.dash, "solid")
         self.assertEqual(traces["실측 기온"].yaxis, "y")
         self.assertEqual(traces["예보 강수량"].type, "bar")
         self.assertEqual(traces["실측 강수량"].yaxis, "y2")

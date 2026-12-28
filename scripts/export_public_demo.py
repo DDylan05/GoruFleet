@@ -7,7 +7,7 @@ import pandas as pd
 
 from utils.daily_forecast import baseline_for, eligible_forecasts
 from utils.live_analysis import load_live_analysis
-from utils.live_display_history import read_day_records
+from utils.live_display_history import read_day_records, rolling_chart_forecast
 from utils.live_refresh import read_publication, read_published_inputs
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -107,6 +107,8 @@ def main():
         weather=weather.reindex(columns=["target_at", "기온", "강수량", "풍속", "습도", "강수확률"]),
         states=states,
     )
+    info["has_rolling_prediction"] = True
+    tables["rolling_prediction"] = rolling_chart_forecast(a)
     tables["baseline"] = baseline_for(a)
     tables["eligible"] = eligible_forecasts(a, tables["baseline"])
     window, _ = read_published_inputs(pub)

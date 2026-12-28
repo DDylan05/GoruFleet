@@ -75,7 +75,7 @@ def _read_forecast_weather(path, now) -> pd.DataFrame:
     if not audit_path.is_file():
         return pd.DataFrame()
     columns = ["target_at", "as_of", "weather_issued_at", "weather_received_at", "기온", "강수량"]
-    data = pd.read_csv(audit_path, usecols=columns, encoding="utf-8-sig")
+    data = pd.read_csv(audit_path, usecols=lambda field: field in (*columns, "습도", "풍속"), encoding="utf-8-sig")
     for name in columns[:4]:
         data[name] = pd.to_datetime(data[name], format="mixed", utc=True, errors="coerce").dt.tz_convert("Asia/Seoul")
     return data.loc[data["as_of"].le(now) & data["weather_received_at"].le(now) & data["weather_issued_at"].le(now)]

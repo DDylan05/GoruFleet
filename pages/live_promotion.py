@@ -5,7 +5,7 @@ from utils.public_snapshot import public_mode
 import streamlit.components.v1 as components
 
 from utils.live_analysis import LIVE_STAGES, REFRESH_SECONDS
-from utils.live_views import STAGE_STATE, live_stage, plan_totals, plot_chart, render_live_header
+from utils.live_views import STAGE_STATE, live_stage, plan_totals, plot_chart, render_live_header, scenario_basis
 from utils.promotion_charts import (
     MILEAGE_COLOR, build_promotion_settings_display, movement_figures, scenario_metrics, show_promotion_kpi_card, stage_figures,
 )
@@ -19,7 +19,7 @@ def confirm_scenario(key, stage, totals):
     if st.session_state.get("live_review_prompt") != key:
         if st.button("선택한 시나리오 적용", type="primary", key="apply_promotion"):
             st.session_state[STAGE_STATE] = stage
-            st.session_state["live_applied_promotion"] = key
+            st.session_state["live_policy_basis"] = key[0]
             st.session_state["live_review_prompt"] = key
             st.rerun()
         return
@@ -36,10 +36,16 @@ def confirm_scenario(key, stage, totals):
 
 @st.fragment(run_every=REFRESH_SECONDS)
 def render_promotion():
-    analysis = render_live_header("프로모션 시뮬레이션", "live_promotion", compact=True, select_basis=True)
+    analysis = render_live_header("프로모션 시뮬레이션", "live_promotion")
     if analysis is None:
         return
-    stage = st.radio("프로모션 단계", LIVE_STAGES, index=LIVE_STAGES.index(live_stage()),
+    basis = scenario_basis(analysis)
+    current_stage = live_stage(analysis)
+    if st.session_state.get("live_promotion_preview_basis") != basis:
+        st.session_state["live_promotion_preview_basis"] = basis
+        if "live_promotion_stage_widget" in st.session_state:
+            st.session_state["live_promotion_stage_widget"] = current_stage
+    stage = st.radio("프로모션 단계", LIVE_STAGES, index=LIVE_STAGES.index(current_stage),
                      format_func=lambda value: f"{value}단계", horizontal=True,
                      key="live_promotion_stage_widget")
     response = analysis.responses.get(stage)
@@ -104,10 +110,10 @@ def render_promotion():
             st.dataframe(display, hide_index=True, height=400)
             st.download_button("전체 이동 계획 CSV 다운로드", plan.to_csv(index=False).encode("utf-8-sig"),
                                file_name=f"promotion_transfer_{analysis.day:%Y%m%d}_{analysis.reference_at:%H}_stage{stage}.csv")
-    key = (analysis.observed_at, analysis.forecast_file_at, stage, tuple(totals.values()))
+    key = (basis, stage, tuple(totals.values()))
     with st.container(horizontal=True, vertical_alignment="center"):
         st.subheader("프로모션 실행")
-        st.caption(f"검토에 적용한 시나리오: {live_stage()}단계")
+        st.caption(f"검토에 적용한 시나리오: {current_stage}단계")
     historical = st.session_state["live_promotion_historical"]
     confirm = st.button("선택한 시나리오 확인", type="primary", key="confirm_promotion", disabled=historical)
     if not historical and (confirm or st.session_state.get("live_review_prompt") == key):

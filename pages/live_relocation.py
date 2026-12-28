@@ -5,7 +5,7 @@ from utils.public_snapshot import public_mode
 import streamlit.components.v1 as components
 
 from utils.live_analysis import REFRESH_SECONDS
-from utils.live_views import show_status_kpi_card, station_label, format_count, live_stage, plan_totals, render_live_header
+from utils.live_views import show_status_kpi_card, station_label, format_count, live_stage, plan_totals, render_live_header, scenario_basis
 from utils.promotion_map import get_kakao_map_js_key
 from utils.relocation_planner import assign_vehicles, build_default_vehicle_selections, build_vehicle_visit_plan, match_supply_demand
 from utils.relocation_route_ui import (
@@ -78,11 +78,11 @@ def render_vehicle_selection(analysis, response, vehicle, basis, *, historical=F
 
 @st.fragment(run_every=REFRESH_SECONDS)
 def render_relocation():
-    stage = live_stage()
-    analysis = render_live_header("직접 재배치 계획", "live_relocation", compact=True, select_basis=True,
-                                  subtitle=f"적용 시나리오: {stage}단계")
+    analysis = render_live_header("직접 재배치 계획", "live_relocation",
+                                  subtitle=lambda selected: f"적용 시나리오: {live_stage(selected)}단계")
     if analysis is None:
         return
+    stage = live_stage(analysis)
     historical = st.session_state["live_relocation_historical"]
     response = analysis.responses.get(stage)
     if response is None:
@@ -90,7 +90,7 @@ def render_relocation():
         return
     plan = response["relocation"]
     totals = plan_totals(response)
-    basis = (analysis.observed_at, analysis.forecast_file_at, stage, tuple(totals.values()))
+    basis = (scenario_basis(analysis), stage, tuple(totals.values()))
     manual = st.session_state.get("live_manual_relocation")
     if not historical and manual is not None and manual[0] == basis:
         plan, demand = manual[-2:]
@@ -144,7 +144,7 @@ def render_relocation():
         routes, errors = stored[1:] if stored is not None and stored[0] == key else ({}, {})
         common_bounds = route_bounds(visits, routes)
         js_key = None if public_mode() else get_kakao_map_js_key()
-        st.markdown(f"### 차량 {vehicle} 도로 경로")
+        st.markdown(f"### 차량 {vehicle} 방문 경로")
         if stops.empty:
             st.info("배정된 작업이 없습니다.")
         else:
@@ -156,8 +156,10 @@ def render_relocation():
                 route = {"route_points": stops[["위도", "경도"]], "distance_m": None, "marker_only": True}
             if route["distance_m"] is not None:
                 summary += f" · 도로 경로 {route['distance_m'] / 1000:,.1f}km"
-            elif not js_key:
-                summary += " · 정류소 간 직선 연결"
+            elif js_key:
+                summary += " · 도로 거리 미확인"
+            else:
+                summary += " · 도로 거리 미확인 (지도는 직선 연결)"
             st.caption(summary)
             if js_key:
                 html = create_kakao_map_html(route, stops, js_key, common_bounds=common_bounds, height=ROUTE_MAP_HEIGHT)

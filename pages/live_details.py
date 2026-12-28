@@ -10,7 +10,7 @@ from utils.live_analysis import REFRESH_SECONDS
 from utils.live_display_history import day_bounds, day_stock, observed_station_status
 from utils.live_inventory import DEMAND
 from utils.live_views import (
-    TOP_LEGEND, plot_chart, render_status_cards, format_count, hourly_usage, operating_day_forecasts, render_imbalance_map, render_live_header, station_label, with_station_names,
+    plot_chart, render_status_cards, format_count, hourly_usage, operating_day_forecasts, render_imbalance_map, render_live_header, station_label, with_station_names,
 )
 from utils.operations_detail_charts import render_recent_usage_comparison, live_stock_figure, usage_comparison_figure
 from utils.operations_simulator import OUTPUT_DIR
@@ -21,6 +21,10 @@ from utils.suspect_usage import (
 
 TABS = ("전체 운영 추이", "정류소별 운영 현황", "정류소별 상세 분석")
 STATUS_COLORS = {"공급부족": "#E45756", "적정": "#447DB8", "공급과잉": "#E3A23B"}
+STATUS_COMPARISON_COLORS = {
+    "예측": ("#F39898", "#91BAE3", "#F7CE80"),
+    "실제": ("#BE3838", "#30669B", "#C99B22"),
+}
 USAGE_COLUMNS = {"rent": "실제대여", "return": "실제반납", "대여예측건수": "예측대여", "반납예측건수": "예측반납"}
 EVIDENCE_LABELS = {
     "기준_시간대": "시간", "관측시작재고": "시작 재고(대)", "예상종료재고": "예상 종료 재고(대)",
@@ -58,27 +62,46 @@ def status_figure(analysis, hour, observed, bounds, archived):
     shared_bounds = pd.concat([bounds[fields], expected[fields]], ignore_index=True).drop_duplicates(keys, keep="last")
     actual = observed_station_status(actual, shared_bounds)
     fig = go.Figure()
-    for label, data, colors in (
-        ("실제", actual, ("#BE3838", "#30669B", "#C99B22")),
-        ("예측", expected, ("#F39898", "#91BAE3", "#F7CE80")),
-    ):
+    hours = pd.date_range(analysis.day, periods=24, freq="h")
+    for label, data in (("예측", expected), ("실제", actual)):
         if data.empty:
             continue
         valid = data.dropna(subset=["하한재고", "상한재고"])
         counts = pd.crosstab(valid["기준_시간대"], valid["운영상태"])
         if counts.empty:
             continue
-        for status, color in zip(("공급부족", "적정", "공급과잉"), colors, strict=True):
+        for status, color in zip(STATUS_COLORS, STATUS_COMPARISON_COLORS[label], strict=True):
             values = counts.get(status, pd.Series(0, index=counts.index)).reindex(range(24))
-            fig.add_bar(x=list(range(24)), y=values, name=f"{label} {status}", marker_color=color, offsetgroup=label,
-                        hovertemplate="%{x:02d}시 %{y:d}개소<extra>%{fullData.name}</extra>")
-    fig.update_xaxes(range=[-0.5, 23.5], tickvals=list(range(24)), ticktext=[f"{h:02d}:00" for h in range(24)])
+            fig.add_bar(x=hours, y=values, name=f"{label} {status}", marker_color=color,
+                        offsetgroup=label, hovertemplate="%{y:d}개소")
+    half_hour = pd.Timedelta(minutes=30)
+    fig.update_xaxes(type="date", range=[hours[0] - half_hour, hours[-1] + half_hour],
+                     tickvals=hours, tickformat="%H:%M", hoverformat="%H:%M")
     fig.update_yaxes(tickformat="d")
     if hour is not None:
-        fig.add_vrect(x0=hour - .5, x1=hour + .5, fillcolor="#0F766E", opacity=.14, line_width=0)
-    fig.update_layout(barmode="stack", height=560, xaxis_title="시간대", yaxis_title="정류소 수(개소)",
-                      hovermode="x unified", legend=TOP_LEGEND)
+        fig.add_vrect(x0=hours[hour] - half_hour, x1=hours[hour] + half_hour,
+                     fillcolor="#0F766E", opacity=.14, line_width=0)
+    fig.update_layout(
+        barmode="stack", height=560, margin=dict(t=12), xaxis_title="시간대", yaxis_title="정류소 수(개소)",
+        hovermode="x unified", showlegend=False,
+    )
     return fig
+
+
+def render_status_heading():
+    rows = []
+    for label, colors in STATUS_COMPARISON_COLORS.items():
+        items = "".join(
+            f'<span style="white-space:nowrap"><span aria-hidden="true" style="color:{color}">■</span> {label} {state}</span>'
+            for state, color in zip(STATUS_COLORS, colors, strict=True)
+        )
+        rows.append(f'<div style="display:flex;justify-content:flex-end;flex-wrap:wrap;gap:0 0.55rem">{items}</div>')
+    st.markdown(
+        '<div style="display:flex;justify-content:space-between;align-items:flex-start;gap:0.35rem 0.75rem;flex-wrap:wrap">'
+        '<strong>시간대별 실제·예측 정류소 운영 상태 비교</strong>'
+        f'<div aria-label="운영 상태 범례" style="margin-left:auto;font-size:0.78rem">{"".join(rows)}</div></div>',
+        unsafe_allow_html=True,
+    )
 
 
 def render_overview(analysis, current, hour, suspects, prediction, observed, bounds, archived):
@@ -93,7 +116,7 @@ def render_overview(analysis, current, hour, suspects, prediction, observed, bou
         else:
             st.info("운영 기준 시각과 이용량을 확인하면 비교 그래프를 표시합니다.")
     with right:
-        st.markdown("**시간대별 실제·예측 정류소 운영 상태 비교**")
+        render_status_heading()
         figure = status_figure(analysis, hour, observed, bounds, archived)
         if not figure.data:
             st.info("적정 재고 범위가 확인된 관측 또는 전망이 없습니다.")
@@ -141,7 +164,6 @@ def render_station_list(analysis, current, hour, suspects, pool, labels, latest)
     forecast = analysis.prediction.loc[analysis.prediction["기준_시간대"].eq(hour)].set_index("대여소_ID")
     rows = rows.join(events[["rent", "return"]], on="대여소_ID").join(forecast[DEMAND].add_prefix("원_"), on="대여소_ID")
     rows["고장 의심"] = pd.NA if suspects is None else rows["대여소_ID"].map(suspects).fillna(0)
-    st.caption(f"조회 결과 {len(rows):,}개 정류소 · 이용량은 기준 시간대의 수집분과 시간대 전체 예측입니다.")
     map_area, table_area = st.columns(2, gap="medium")
     visible = rows["대여소_ID"].tolist()
     with map_area:
@@ -216,7 +238,7 @@ def render_station_detail(analysis, current, hour, suspects, pool, labels, lates
 
 @st.fragment(run_every=REFRESH_SECONDS)
 def render_details():
-    analysis = render_live_header("운영 상세 현황", "live_details", compact=True, select_basis=True)
+    analysis = render_live_header("운영 상세 현황", "live_details")
     if analysis is None:
         return
     current = with_station_names(analysis.reference_rows, analysis.stations)

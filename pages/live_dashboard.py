@@ -11,8 +11,8 @@ from utils.live_analysis import REFRESH_SECONDS, load_operating_stations
 from utils.live_data_probe import KST
 from utils.kakao_station_map import render_priority_station_list
 from utils.live_views import (
-    daily_demand_chart_data, format_count, load_current_aws_weather, render_imbalance_map,
-    operating_day_forecasts, plot_chart, render_live_header, station_display_name, station_label, usage_figure, weather_figure, render_status_cards, with_station_names,
+    daily_demand_chart_data, dashboard_rolling_forecast, format_count, load_current_aws_weather, render_imbalance_map,
+    plot_chart, render_live_header, station_display_name, station_label, usage_figure, observed_weather_figures, render_status_cards, with_station_names,
 )
 from utils.operations_detail_charts import render_recent_usage_comparison
 
@@ -35,10 +35,11 @@ def observed_weather_for_chart(analysis):
     if not usable.empty and usable["observed_at"].max() >= reference:
         return weather
     aws = load_current_aws_weather(reference)
-    if aws is None or (pd.isna(aws.temperature_c) and pd.isna(aws.precipitation.value)):
+    if aws is None or all(pd.isna(value) for value in (aws.temperature_c, aws.precipitation.value, aws.humidity_pct, aws.wind_m_s)):
         return weather
     chart_observation = pd.DataFrame([{"observed_at": aws.target_at, "rain_start_at": aws.rain_start_at,
-                                       "기온": aws.temperature_c, "강수량": aws.precipitation.value}])
+                                       "기온": aws.temperature_c, "강수량": aws.precipitation.value,
+                                       "습도": aws.humidity_pct, "풍속": aws.wind_m_s}])
     return pd.concat([weather, chart_observation], ignore_index=True)
 
 
@@ -121,10 +122,15 @@ def show_station_panel(analysis, current):
     map_area, priority_area = st.columns([1.2, 1], gap="medium")
     with map_area:
         st.subheader("정류소 현황 지도", help="마커를 클릭하면 해당 정류소의 상세 정보를 확인할 수 있습니다.")
-        clicked = render_imbalance_map(map_rows, key=f"live_dashboard_map_{revision}", selected_station_id=selected,
+        if st.session_state.pop("live_map_reveal_station", False):
+            st.session_state["live_map_status"] = "전체"
+        status_filter = st.segmented_control("운영 상태 표시", ["전체", "공급부족", "적정", "공급과잉"],
+                                             default="전체", key="live_map_status", label_visibility="collapsed")
+        displayed = map_rows if status_filter in (None, "전체") else map_rows.loc[map_rows["운영상태"].eq(status_filter)]
+        clicked = render_imbalance_map(displayed, key=f"live_dashboard_map_{revision}", selected_station_id=selected,
                                        hovered_station_id=hover if hover in visible else None, stock_column="관측재고",
                                        selection_revision=st.session_state.get(SELECTION_REVISION, 0))
-        if clicked in visible and (not from_priority or clicked == selected):
+        if clicked in set(displayed["대여소_ID"]) and (not from_priority or clicked == selected):
             selected = clicked
             st.session_state[SELECTED_STATION] = clicked
     with priority_area:
@@ -138,6 +144,8 @@ def show_station_panel(analysis, current):
                 clicked = getattr(result, "selected_station_id", None)
                 if clicked in visible:
                     st.session_state[SELECTED_STATION] = clicked
+                    if clicked not in set(displayed["대여소_ID"]):
+                        st.session_state["live_map_reveal_station"] = True
                     st.session_state[SELECTION_REVISION] = st.session_state.get(SELECTION_REVISION, 0) + 1
                     st.rerun()
             else:
@@ -146,7 +154,7 @@ def show_station_panel(analysis, current):
 
 @st.fragment(run_every=REFRESH_SECONDS)
 def render_dashboard():
-    analysis = render_live_header("운영 대시보드", "live_dashboard", compact=True, select_basis=True)
+    analysis = render_live_header("운영 대시보드", "live_dashboard")
     weather = observed_weather_for_chart(analysis)
     if analysis is None:
         st.subheader("정류소 현황 지도")
@@ -157,35 +165,27 @@ def render_dashboard():
         else:
             render_imbalance_map(stations, key="live_dashboard_station_locations", stock_column="관측재고")
         if not weather.empty:
-            st.subheader("시간대별 기상 변화")
-            day = pd.Timestamp(datetime.now(KST).date())
-            plot_chart(weather_figure(weather, pd.DataFrame(), day), key="live_weather_only")
+            render_weather_charts(weather, pd.Timestamp(datetime.now(KST).date()))
         return
     current = with_station_names(analysis.reference_rows, analysis.stations)
     render_status_cards(analysis)
     show_station_panel(analysis, current)
     st.divider()
-    earlier, future, _, _ = operating_day_forecasts(analysis)
-    baseline = baseline_for(analysis)
-    if analysis.publication and analysis.publication.folder.name.startswith("stock-"):
-        audit = analysis.publication.forecast_path
-        sources = pd.read_csv(audit.with_name(audit.stem + "_audit.csv"))
-        if "forecast_origin" in sources:
-            ids = sources.loc[sources["forecast_origin"].ne("baseline"), ["대여소_ID", "기준_시간대"]]
-            future = future.merge(ids, on=["대여소_ID", "기준_시간대"])
-    updated = pd.concat([earlier, future], ignore_index=True)
-    events = analysis.events
-    if not analysis.prediction.empty:
-        events = events.loc[events["station_id"].isin(analysis.prediction["대여소_ID"])]
-    usage, standard = daily_demand_chart_data(events, updated, baseline, analysis.day)
+    usage, standard = daily_demand_chart_data(analysis, dashboard_rolling_forecast(analysis), baseline_for(analysis))
     left, right = st.columns(2, gap="large")
     with left:
         st.subheader(CHART_TITLE)
         for kind, key in (("대여", "rent"), ("반납", "return")):
             plot_chart(usage_figure(usage, standard, analysis.day, kind=kind), key=f"live_demand_{key}")
     with right:
-        st.subheader("시간대별 기상 변화")
-        plot_chart(weather_figure(weather, pd.DataFrame(), analysis.day), key="live_weather")
+        render_weather_charts(weather, analysis.day)
+
+
+def render_weather_charts(weather, day):
+    st.subheader("시간대별 기상 변화")
+    temperature, humidity = observed_weather_figures(weather, day)
+    plot_chart(temperature, key="live_weather")
+    plot_chart(humidity, key="live_weather_humidity_wind")
 
 
 render_dashboard()

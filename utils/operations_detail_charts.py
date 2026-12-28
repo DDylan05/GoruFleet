@@ -6,6 +6,10 @@ from plotly.subplots import make_subplots
 import streamlit as st
 
 
+USAGE_ACTUAL_COLORS = {"대여": "#E45756", "반납": "#2563EB"}
+USAGE_ACTUAL_OPACITY = 0.72
+USAGE_PREDICTION_COLOR = "#D97706"
+
 def usage_comparison_figure(hourly: pd.DataFrame, reference_hour: int, *, live: bool = False):
     observed = hourly["기준_시간대"] < int(reference_hour)
     hours = [f"{int(hour):02d}:00" for hour in hourly["기준_시간대"]]
@@ -21,26 +25,26 @@ def usage_comparison_figure(hourly: pd.DataFrame, reference_hour: int, *, live: 
     )
 
     figure.add_trace(go.Bar(
-        x=hours, y=actual_rentals, name="실제 이용량",
-        marker=dict(color="#E45756", opacity=0.72),
-        legendgroup="actual", showlegend=True,
+        x=hours, y=actual_rentals, name="실제 대여량" if live else "실제 이용량",
+        marker=dict(color=USAGE_ACTUAL_COLORS["대여"], opacity=USAGE_ACTUAL_OPACITY),
+        legendgroup="actual", showlegend=True, legendrank=10,
         hovertemplate="실제 대여: %{y:,.0f}대<extra></extra>",
     ), row=1, col=1)
     figure.add_trace(go.Scatter(
         x=hours, y=hourly["예측대여"], name="모델 예측량",
-        mode="lines+markers", line=dict(color="#D97706", width=2.5, dash="dash"),
-        marker=dict(size=5), legendgroup="prediction", showlegend=True,
+        mode="lines+markers", line=dict(color=USAGE_PREDICTION_COLOR, width=2.5, dash="dash"),
+        marker=dict(size=5), legendgroup="prediction", showlegend=True, legendrank=30 if live else 20,
         hovertemplate="모델 예측 대여량: %{y:," + (".0f" if live else ".1f") + "}대<extra></extra>",
     ), row=1, col=1)
     figure.add_trace(go.Bar(
-        x=hours, y=actual_returns, name="실제 이용량",
-        marker=dict(color="#2563EB", opacity=0.72),
-        legendgroup="actual", showlegend=False,
+        x=hours, y=actual_returns, name="실제 반납량" if live else "실제 이용량",
+        marker=dict(color=USAGE_ACTUAL_COLORS["반납"], opacity=USAGE_ACTUAL_OPACITY),
+        legendgroup="actual_return" if live else "actual", showlegend=live, legendrank=20,
         hovertemplate="실제 반납: %{y:,.0f}대<extra></extra>",
     ), row=2, col=1)
     figure.add_trace(go.Scatter(
         x=hours, y=hourly["예측반납"], name="모델 예측량",
-        mode="lines+markers", line=dict(color="#D97706", width=2.5, dash="dash"),
+        mode="lines+markers", line=dict(color=USAGE_PREDICTION_COLOR, width=2.5, dash="dash"),
         marker=dict(size=5), legendgroup="prediction", showlegend=False,
         hovertemplate="모델 예측 반납량: %{y:," + (".0f" if live else ".1f") + "}대<extra></extra>",
     ), row=2, col=1)
@@ -167,7 +171,7 @@ def live_stock_figure(day, hour, observations, projected, evidence):
         figure.add_scatter(x=hours + pd.Timedelta(hours=1), y=ends, name="예상 종료 재고",
                            mode="lines+markers", connectgaps=False, line=dict(color="#2878A5", width=3),
                            marker_size=7, cliponaxis=False,
-                           hovertemplate="%{x|%m-%d %H:%M}<br>예상 종료 재고 %{y:,.0f}대<extra></extra>")
+                           hovertemplate="%{x|%H:%M}<br>예상 종료 재고 %{y:,.0f}대<extra></extra>")
     if not observations.empty:
         actual = observations.sort_values("기준시각").assign(hour=observations["기준시각"].dt.hour)
         actual = actual.drop_duplicates("hour", keep="last").set_index("hour").reindex(range(24))

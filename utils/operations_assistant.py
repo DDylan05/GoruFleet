@@ -466,7 +466,6 @@ def _serialize_context(context: Any) -> str:
 
 def _build_messages(page_key: str, page_context: str) -> list[dict[str, str]]:
     page = PAGE_GUIDE.get(page_key, PAGE_GUIDE["dashboard"])
-    read_only = public_mode()
     page_specific_rules = """
 [AI 운영 분석 화면의 추가 규칙]
 - 현재 시점 수치는 실적 기반 기준 시점 분석의 '현재 운영 상태'를 기준으로 답한다.
@@ -489,6 +488,10 @@ def _build_messages(page_key: str, page_context: str) -> list[dict[str, str]]:
 - 발송, 배차 및 현장 작업 완료는 실제 실행 기록이 확인되는 경우에만 설명한다. 모의 결과와 검토 상태는 실행 기록이 아니다.
 - 갱신 지연 안내가 있으면 이전 정상 분석 또는 확인된 데이터라는 상태를 함께 전달한다.
 - 운영 이력의 조회일은 실시간 운영 기준을 변경하지 않는다.
+- 강서 운영 날씨 질문에는 화면 컨텍스트의 '기상'을 사용한다. 답변에 KST와 단위(°C, mm, %, m/s)를 붙이고, 강서 AWS 지점 관측을 개별 대여소의 관측값으로 확대하지 않는다.
+- 실측 시각, 예보 발표·수신 시각, 예보 대상 시각을 구분한다. 비가 언제 왔는지는 강수 집계 구간(시작부터 1시간)으로 답하고, 자료가 비어 있으면 미확인이라고 답한다. 0 mm는 확인된 무강수다.
+- 향후 운영을 묻는 경우 저장된 예보와 같은 시간대의 수요·재고 전망을 비교 대상으로 안내한다. 날씨가 이용량 변화를 일으켰다거나 특정 비율로 영향을 미쳤다고 단정하지 않는다.
+- 예를 들어 관측 강수만 있는 상태에서 앞으로 비가 오는지 묻는다면, 마지막 실측 구간을 알려 주고 미래 시간대의 저장 예보가 없다고 답한다.
 """
     system_prompt = f"""
 너는 공유 PM 운영 솔루션의 공통 AI 운영 도우미다.
@@ -502,7 +505,7 @@ def _build_messages(page_key: str, page_context: str) -> list[dict[str, str]]:
 
 {page_specific_rules}
 [지원 범위 및 용어 규칙]
-- 지원 범위는 GoruFleet의 공유 PM 운영, 대여소 재고, 수요 예측, 프로모션, 직접 재배치, 운영 정책 및 보고서다.
+- 지원 범위는 GoruFleet의 공유 PM 운영, 대여소 재고, 운영에 쓰는 강서 기상 관측·예보, 수요 예측, 프로모션, 직접 재배치, 운영 정책 및 보고서다.
 - 화면의 주제와 무관한 질문은 답하지 말고 다음과 같이 안내한다: "{OUT_OF_SCOPE_MESSAGE}"
 - 질문에 프로젝트 키워드가 직접 포함되지 않아도 현재 화면과 대화 맥락상 관련된 질문이면 지원 범위로 처리한다.
 - "미충족 대여수요"와 "예상 미충족 대여 수요"는 같은 지표를 뜻한다. 절대 수량만으로 충분·부족을 단정하지 말고, 전체 예상 대여 수요 대비 비율이나 허용 기준이 없으면 판단에 필요한 추가 기준을 설명한다.
@@ -742,10 +745,12 @@ def _render_assistant_panel(page_key: str, page_context: str) -> None:
         unsafe_allow_html=True,
     )
 
-    with st.container(horizontal=True, vertical_alignment="center"):
-        st.markdown("**AI 운영 도우미**")
+    title, actions = st.columns([1, 1], gap="small", vertical_alignment="center")
+    title.markdown("**AI 운영 도우미**")
+    with actions.container(horizontal=True, horizontal_alignment="right", vertical_alignment="center"):
         st.button("기록 지우기", key="operations_assistant_clear_history", on_click=_request_clear_history)
-        st.button("닫기", key="assistant_close", on_click=_hide_assistant, args=(True,))
+        st.button("×", key="assistant_close", type="tertiary", help="AI 운영 도우미 닫기",
+                  on_click=_hide_assistant, args=(True,))
 
     # 삭제 확인 팝업: Streamlit은 대화창 안에 대화창을 또 열 수 없어 가운데 오버레이로 표시한다.
     if st.session_state.get(CONFIRM_CLEAR_KEY):
@@ -782,6 +787,9 @@ def _render_assistant_panel(page_key: str, page_context: str) -> None:
     with st.container(key="operations-assistant-composer"):
         with st.expander("추천 질문", expanded=False):
             prompts = page["questions"]
+            if '"기상"' in page_context:
+                prompts = [*prompts, "강서구의 최근 실측 기상과 이후 예보를 비교해 주세요.",
+                           "비나 강풍이 예상되면 어떤 이용량과 재고를 같이 확인해야 하나요?"]
             for index in range(0, len(prompts), 2):
                 columns = st.columns(2)
                 for offset, column in enumerate(columns):

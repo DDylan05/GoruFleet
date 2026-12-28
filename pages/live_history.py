@@ -12,8 +12,8 @@ from utils.live_operations import LiveOperationsError, load_neon_database_url
 from utils.live_analysis import load_operating_stations
 from utils.live_display_history import observed_station_status
 from utils.live_views import (
-    TOP_LEGEND, analysis_for, analysis_records, format_count, format_time, get_live_store,
-    live_ai_context, plot_chart, station_label,
+    STATUS_KPI_COLORS, TOP_LEGEND, analysis_for, analysis_records, format_count, format_time, get_live_store,
+    live_ai_context, plot_chart, show_status_kpi_card, station_label,
 )
 from utils.operations_assistant import render_operations_assistant
 from utils.page_header import render_page_title
@@ -135,12 +135,13 @@ def render_history():
         if len(comparable) else (label, None, None, "개")
         for label, state in (("공급 부족 정류소 수", "공급부족"), ("공급 과잉 정류소 수", "공급과잉"))
     ]
-    for card, (label, actual, comparison_value, unit) in zip(st.columns(4), [
+    for card, (label, actual, comparison_value, unit), color in zip(st.columns(4, gap="medium"), [
         ("실제 대여량", row["실제 대여"], other["실제 대여"], "건"),
         ("실제 반납량", row["실제 반납"], other["실제 반납"], "건"), *counts,
-    ], strict=True):
+    ], STATUS_KPI_COLORS, strict=True):
         difference = f"{actual - comparison_value:+,.0f}{unit}" if pd.notna(actual) and pd.notna(comparison_value) else "미확인"
-        card.metric(f"{label} 차이", difference)
+        with card:
+            show_status_kpi_card(f"{label} 차이", difference, color)
         card.caption(f"조회일 {format_count(actual, unit)} · 비교일 {format_count(comparison_value, unit)}")
     context = live_ai_context(view.analysis, view.message)
     context["선택 이력"] = {"정류소": station or "강서구 전체", "조회일": str(selected), "비교일": str(compare),
