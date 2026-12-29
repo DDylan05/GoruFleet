@@ -1,11 +1,13 @@
 """Exercise the deployed entrypoint with external services and model loading blocked."""
 from contextlib import ExitStack
+from io import BytesIO
 import json
-from datetime import date
+from datetime import date, datetime, timezone
 from pathlib import Path
 import socket
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+from zipfile import ZipFile
 
 from streamlit.testing.v1 import AppTest
 
@@ -13,6 +15,39 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class PublicSnapshotTest(unittest.TestCase):
+    def test_public_feed_retains_the_last_success_on_error_or_regression(self):
+        from utils.public_feed import PublicFeed
+        from utils.public_snapshot import BUNDLE
+
+        fallback = BUNDLE.read_bytes()
+        newer = BytesIO()
+        with ZipFile(BytesIO(fallback)) as original, ZipFile(newer, "w") as updated:
+            for name in original.namelist():
+                data = original.read(name)
+                if name == "manifest.json":
+                    manifest = json.loads(data)
+                    manifest["prepared_at"] = "2026-12-28T15:39:00+09:00"
+                    data = json.dumps(manifest).encode()
+                updated.writestr(name, data)
+
+        def response(bundle):
+            result = Mock(status_code=200, headers={})
+            result.iter_content.return_value = [bundle]
+            return result
+
+        feed = PublicFeed(fallback)
+        with patch("utils.public_feed.monotonic", side_effect=[1, 65, 129]), patch(
+            "utils.public_feed.requests.get",
+        ) as get:
+            get.return_value.__enter__.side_effect = [response(newer.getvalue()), response(fallback), OSError()]
+            accepted, regressed, unavailable = feed.get(), feed.get(), feed.get()
+        self.assertFalse(accepted.error)
+        self.assertTrue(regressed.error)
+        self.assertTrue(unavailable.error)
+        self.assertEqual(accepted.bundle, newer.getvalue())
+        self.assertEqual(regressed.bundle, accepted.bundle)
+        self.assertEqual(unavailable.bundle, accepted.bundle)
+
     def test_shared_pages_without_services(self):
         connect = socket.socket.connect
         calls = []
@@ -30,7 +65,13 @@ class PublicSnapshotTest(unittest.TestCase):
                 block()
             return connect(sock, address)
 
+        from utils.public_feed import FeedView, bundle_time
+        from utils.public_snapshot import BUNDLE
+
+        data = BUNDLE.read_bytes()
+        offline_view = FeedView(data, bundle_time(data), datetime.now(timezone.utc), False)
         with ExitStack() as stack:
+            stack.enter_context(patch("utils.public_feed.PublicFeed.get", return_value=offline_view))
             stack.enter_context(patch.object(socket.socket, "connect", local_only))
             for target in (
                 "psycopg.connect",

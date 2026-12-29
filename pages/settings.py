@@ -40,6 +40,14 @@ with st.expander("데이터 갱신 상세"):
     if view.message:
         st.warning(view.message)
     st.caption(f"최근 조회 시도 {format_time(view.last_attempt)}")
+    if public_mode():
+        from utils.public_snapshot import manifest
+
+        info = manifest()
+        if info.get("collection_completed_at"):
+            st.caption(f"수집 완료 · {format_time(pd.Timestamp(info['collection_completed_at']))} KST")
+        mode = {"new": "기존 모델로 새 예측 완료", "reused": "저장된 예측 재사용"}.get(info.get("forecast_mode"), "방식 미확인")
+        st.caption(f"공개 분석 · {mode} · {format_time(analysis.prepared_at)} KST")
     if analysis is not None:
         publication = getattr(analysis, "publication", None)
         st.dataframe(pd.DataFrame([

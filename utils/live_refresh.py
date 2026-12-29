@@ -213,7 +213,7 @@ def reuse_forecast(publication, previous):
     return load_prediction_data(publication.forecast_path)
 
 
-def _prepare_publication(publication: Publication, previous: Publication | None, database_url: str, *, stock_only=False) -> None:
+def _prepare_publication(publication: Publication, previous: Publication | None, database_url: str, *, stock_only=False, saved_history_only=False) -> None:
     from utils.live_dashboard_data import read_dashboard_weather, read_dashboard_window
     from utils.weather_demand_predictor import run_weather_candidate_prediction
 
@@ -233,10 +233,10 @@ def _prepare_publication(publication: Publication, previous: Publication | None,
     latest = stock.loc[stock["observed_at"].eq(publication.stock_at)]
     if not has_contiguous_stock_forecast(forecast, latest, publication.stock_at):
         raise ForecastNotConnected()
-    archive, notes = supplement_stock_history(
-        database_url, window["stock"], window.get("stock_history", empty_stock_history()),
-        forecast, publication.stock_at,
-    )
+    archive = window.get("stock_history", empty_stock_history())
+    notes = []
+    if not saved_history_only:
+        archive, notes = supplement_stock_history(database_url, window["stock"], archive, forecast, publication.stock_at)
     window["stock_history"] = archive
     for name, data in {**window, "observed_weather": weather}.items():
         data.to_csv(publication.folder / f"{name}.csv.gz", index=False)
@@ -249,7 +249,7 @@ def _prepare_publication(publication: Publication, previous: Publication | None,
     )
 
 
-def refresh_once(now: datetime | None = None, *, stock_only=False, predict_every_hours=1) -> dict:
+def refresh_once(now: datetime | None = None, *, stock_only=False, predict_every_hours=1, saved_history_only=False) -> dict:
     """Publish locally and persist only missing archive observations to Neon."""
     fixed_clock = now is not None
     now = (now or datetime.now(KST)).astimezone(KST)
@@ -297,7 +297,8 @@ def refresh_once(now: datetime | None = None, *, stock_only=False, predict_every
                     if not final.is_dir():
                         with TemporaryDirectory(prefix=".prediction-", dir=root) as folder:
                             pending = Publication(Path(folder), run_id, cutoff, stock_at, target)
-                            _prepare_publication(pending, previous, database_url, stock_only=stock_only)
+                            _prepare_publication(pending, previous, database_url, stock_only=stock_only,
+                                                 saved_history_only=saved_history_only)
                             pending.folder.replace(final)
                     else:
                         _validate_publication(Publication(final, run_id, cutoff, stock_at, target))
@@ -324,6 +325,8 @@ def refresh_once(now: datetime | None = None, *, stock_only=False, predict_every
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--publish-public", action="store_true", help="Publish the completed analysis to the public data branch.")
+    parser.add_argument("--saved-history-only", action="store_true", help="Use saved stock history without calling Seoul or writing to Neon.")
     parser.add_argument("--watch", action="store_true", help="Continue checking for new collection runs.")
     parser.add_argument("--stock-only", action="store_true", help="Reuse saved demand and only update operations.")
     parser.add_argument("--predict-every-hours", type=int, choices=range(1, 25), default=1,
@@ -333,7 +336,11 @@ def main() -> None:
     if args.poll_seconds < 15:
         parser.error("--poll-seconds must be at least 15")
     while True:
-        result = refresh_once(stock_only=args.stock_only, predict_every_hours=args.predict_every_hours)
+        result = refresh_once(stock_only=args.stock_only, predict_every_hours=args.predict_every_hours,
+                              saved_history_only=args.saved_history_only)
+        if args.publish_public and result["status"] in {"published", "up_to_date"}:
+            from scripts.publish_public_data import publish
+            publish()
         print(json.dumps(result, ensure_ascii=False), flush=True)
         if not args.watch:
             raise SystemExit(1 if result["status"] in {"failed", "collection_journal_unavailable"} else 0)

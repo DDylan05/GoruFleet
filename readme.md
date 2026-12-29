@@ -13,7 +13,9 @@ python -m pip install -r public_demo/requirements.txt
 python -m streamlit run public_demo/app.py
 ```
 
-Streamlit Community Cloud에서는 저장소 `DDylan05/GoruFleet`, 브랜치 `codex/gorufleet-v2-live`, 진입점 `public_demo/app.py`를 선택한다. 공개 앱의 의존성은 같은 폴더의 requirements.txt에 있다. Secrets 입력은 필요 없다. 스냅샷을 교체할 때까지 같은 운영일이 표시되며, 비활성 앱은 절전 후 첫 접속에 기동 시간이 걸릴 수 있다. [Community Cloud 배포 문서](https://docs.streamlit.io/deploy/streamlit-community-cloud/deploy-your-app/deploy)
+Streamlit Community Cloud에서는 저장소 `DDylan05/GoruFleet`, 브랜치 `codex/gorufleet-v2-live`, 진입점 `public_demo/app.py`를 선택한다. 공개 앱의 의존성은 같은 폴더의 requirements.txt에 있다. Secrets 입력은 필요 없다. 공개 앱은 GitHub `public-live-data` 브랜치에 검증 후 발행된 집계·예측 ZIP을 분당 한 번 확인한다. 새 발행본이 확인되면 열린 화면도 갱신한다. 조회 오류나 발행 지연 시 마지막으로 읽은 정상본을 유지하며, 첫 조회가 실패하면 배포에 포함된 자료로 표시한다. 비활성 앱은 절전 후 첫 접속에 기동 시간이 걸릴 수 있다. [Community Cloud 배포 문서](https://docs.streamlit.io/deploy/streamlit-community-cloud/deploy-your-app/deploy)
+
+운영 PC의 예약 작업은 프로젝트 루트에서 `python -m utils.live_refresh --saved-history-only --publish-public`을 주기적으로 실행한다. 새 수집분이 있을 때만 기존 모델로 분석하고, 로컬 정상 발행본이 바뀐 경우에만 검증된 ZIP을 데이터 전용 브랜치에 올린다. GitHub 쓰기 인증은 운영 PC에서만 사용한다. 운영 PC가 꺼져 있으면 새 예측과 공개 발행은 중단되며 Vercel 수집과 마지막 공개본 제공은 계속된다.
 
 ### 수집에서 운영 판단까지
 

@@ -1,6 +1,21 @@
 import streamlit as st
 
 
+@st.fragment(run_every=60)
+def public_status_sidebar():
+    from datetime import datetime
+    from utils.live_data_probe import KST
+    from utils.public_snapshot import feed_status, manifest, pin_public_feed
+
+    if pin_public_feed():
+        st.rerun()
+    info = manifest()
+    st.caption(f"공개 데모 · 운영일 {info['day']} · 마지막 분석 {info['prepared_at'][:16].replace('T', ' ')} KST")
+    _, warning = feed_status(datetime.now(KST))
+    if warning:
+        st.caption(warning)
+
+
 def run_app(*, public=False):
     st.set_page_config(
         page_title="GoruFleet",
@@ -24,12 +39,8 @@ def run_app(*, public=False):
     st.sidebar.title("🚲 GoruFleet")
     st.sidebar.caption("PM 재고 균형 운영 솔루션")
     if public:
-        from utils.public_snapshot import manifest
-
-        info = manifest()
-        st.sidebar.caption(
-            f"공개 데모 · 운영일 {info['day']} · 마지막 분석 {info['prepared_at'][:16].replace('T',' ')} KST"
-        )
+        with st.sidebar:
+            public_status_sidebar()
     st.sidebar.divider()
     st.markdown(
         """

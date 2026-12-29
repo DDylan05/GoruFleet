@@ -8,7 +8,7 @@ import pandas as pd
 from utils.daily_forecast import baseline_for, eligible_forecasts
 from utils.live_analysis import load_live_analysis
 from utils.live_display_history import read_day_records, rolling_chart_forecast
-from utils.live_refresh import read_publication, read_published_inputs
+from utils.live_refresh import read_publication, read_published_inputs, report_publications
 
 ROOT = Path(__file__).resolve().parents[1]
 DEST = ROOT / "public_demo" / "analysis.zip"
@@ -67,6 +67,15 @@ def historical_usage(pub, window):
                     part.updated_at, utc=True, format="mixed"
                 )
                 frames[name].append(part)
+    daily = {}
+    for (day, _), archived in report_publications(pub, pub.stock_at.date()).items():
+        if day != pub.stock_at.date() and (day not in daily or archived.published_at > daily[day].published_at):
+            daily[day] = archived
+    for archived in daily.values():
+        archived_window, _ = read_published_inputs(archived)
+        for name in frames:
+            same_day = archived_window[name]["day"].eq(archived.stock_at.date())
+            frames[name].append(archived_window[name].loc[same_day])
     for name, parts in frames.items():
         keys = ["day", "hour", "station_id"] if name == "events" else ["day", "hour"]
         # A later saved version replaces its entire day, including rows that disappeared.
@@ -84,8 +93,7 @@ def historical_usage(pub, window):
         yield "history_" + name, frame
 
 
-def main():
-    pub = read_publication()
+def export_snapshot(pub, destination=DEST):
     if pub is None or pub.published_at is None:
         raise ValueError("완료된 로컬 발행본이 필요합니다.")
     a = load_live_analysis(pub.cutoff, publication=pub)
@@ -96,6 +104,8 @@ def main():
         for key in TIMES
     }
     info["day"] = a.day.date().isoformat()
+    info["collection_completed_at"] = pub.cutoff.isoformat()
+    info["forecast_mode"] = "reused" if pub.folder.name.startswith("stock-") else "new"
     tables = {key: getattr(a, key) for key in FRAMES}
     tables["stations"] = a.stations[["대여소_ID", "대여소명", "위도", "경도"]]
     tables["forecast_weather"] = a.forecast_weather.drop_duplicates("target_at")
@@ -137,7 +147,7 @@ def main():
         for k in ("validation_start", "validation_end")
     }
     tables["metrics"] = pd.read_csv(model / "evaluation_metrics.csv")
-    tmp = DEST.with_suffix(".tmp")
+    tmp = destination.with_suffix(".tmp")
     with ZipFile(tmp, "w", ZIP_DEFLATED) as archive:
         archive.writestr(
             "manifest.json", json.dumps(info, ensure_ascii=False, allow_nan=False)
@@ -145,8 +155,8 @@ def main():
         for name, frame in tables.items():
             if frame is not None:
                 archive.writestr(name + ".parquet", frame.to_parquet(index=False))
-    tmp.replace(DEST)
+    tmp.replace(destination)
 
 
 if __name__ == "__main__":
-    main()
+    export_snapshot(read_publication())
